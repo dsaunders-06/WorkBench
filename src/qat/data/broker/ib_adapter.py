@@ -688,7 +688,7 @@ class IBAdapter:
         if getattr(self, "_open_orders_sync_blocked", False):
             raise ConnectionError("IBKR open orders unavailable until synchronization completes")
         if session is not None and self.open_order_session() != session:
-            raise ConnectionError("IBKR open-order session changed before cancellation")
+            raise ConnectionError("IBKR open-order session changed")
 
     def _check_not_read_only(self) -> None:
         if self.read_only:
@@ -2335,6 +2335,8 @@ class IBAdapter:
 
     async def execution_positions(self) -> list[Position]:
         """Request a completed position snapshot before rebasing executions."""
+        self._require_open_order_sync()
+        session = self.open_order_session()
         request = getattr(self.ib_client, "reqPositionsAsync", None)
         if not callable(request):
             raise RuntimeError("IBKR position snapshots are unavailable")
@@ -2349,7 +2351,9 @@ class IBAdapter:
         rows = await self._call(
             asyncio.shield(self._execution_position_request), "execution positions"
         )
-        return await self._position_rows(rows)
+        holdings = await self._position_rows(rows)
+        self._require_open_order_sync(session=session)
+        return holdings
 
     async def _position_rows(self, positions: list[IBPosition]) -> list[Position]:
         marks = self._portfolio_marks()

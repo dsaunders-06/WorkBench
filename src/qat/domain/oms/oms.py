@@ -1242,8 +1242,7 @@ class OMS:
                 for o in account_orders
                 if o.symbol == symbol and o.status not in TERMINAL_STATUSES
             ]
-            held = await self._broker_quantity(symbol)
-            self._require_open_order_session(session)
+            held = await self._exit_recovery_quantity(symbol, session)
             if (
                 held is None
                 or not math.isfinite(held)
@@ -2936,6 +2935,26 @@ class OMS:
     def _require_open_order_session(self, session: int | None) -> None:
         if self._open_order_session() != session:
             raise _OpenOrderSessionChanged("Broker session changed during open-order preflight")
+
+    async def _exit_recovery_quantity(self, symbol: str, session: int | None) -> float | None:
+        """Read the holding for a captured plan. Absence never proves flatness."""
+        reader = getattr(self.broker, "execution_positions", None)
+        positions: list[Position]
+        if callable(reader):
+            positions = await reader()
+        elif self._execution_history_required:
+            return None
+        else:
+            # Simulation brokers can report a positive holding directly.
+            positions = await self.broker.positions()
+        self._require_open_order_session(session)
+        matches = [position for position in positions if position.symbol == symbol]
+        if len(matches) != 1 or not matches[0].qat_holding:
+            return None
+        quantity = matches[0].quantity
+        if quantity == 0 and (not callable(reader) or session is None):
+            return None
+        return quantity
 
     async def _broker_quantity(self, symbol: str) -> float | None:
         """What the broker says is held, or None if it cannot be asked.

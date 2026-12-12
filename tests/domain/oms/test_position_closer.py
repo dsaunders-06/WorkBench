@@ -116,6 +116,7 @@ class _FakeBroker:
         # stripped and is the whole point of the "refusal after cancels" tests.
         self._cancel_raises_for = set(cancel_raises_for)
         self.open_orders_calls = 0
+        self.execution_position_requests = 0
         self._recovery_phase = False
         self.cancelled_ids = []
         self._cancelled = False
@@ -124,6 +125,13 @@ class _FakeBroker:
         use_after = self._cancelled and self._positions_after
         source = self._positions_after if use_after else self._positions
         return [Position(symbol=s, quantity=q, avg_price=100.0) for s, q in source.items()]
+
+    def open_order_session(self):
+        return 1
+
+    async def execution_positions(self):
+        self.execution_position_requests += 1
+        return await self.positions()
 
     async def open_orders(self):
         # Reads 1 and 2 are the capture and the verification re-read. Anything
@@ -976,6 +984,7 @@ async def test_already_flat_admits_a_leg_may_have_filled(closer_factory):
     result = await closer.close_position("CBA.AX", operator="tester")
     assert result.outcome is CloseOutcome.CLOSED
     assert result.quantity == 0.0
+    assert closer.broker.execution_position_requests == 1
     assert "filled" in result.detail.lower(), "a leg filling is one of the two possibilities"
     assert "cancel" in result.detail.lower()
 
@@ -1272,6 +1281,7 @@ async def test_recovery_over_a_flat_position_never_tells_the_operator_to_place_a
     lowered = result.detail.lower()
     assert "no stop" not in lowered, "there is nothing held that could lack one"
     assert "re-place it by hand" not in lowered, "obeying that is a naked short"
+    assert closer.broker.execution_position_requests == 1
     assert "flat" in lowered, "and it must say WHY there is nothing to do"
 
 

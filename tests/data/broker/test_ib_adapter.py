@@ -373,6 +373,7 @@ async def test_open_orders_are_unavailable_during_and_after_failed_sync(reconnec
             self.finish = asyncio.Event()
             self.failed_sync = True
             self.requests = 0
+            self.position_requests = 0
 
         async def connectAsync(self, *_args, raiseSyncErrors=False, **_kwargs):
             self.connected = True
@@ -383,6 +384,10 @@ async def test_open_orders_are_unavailable_during_and_after_failed_sync(reconnec
 
         async def reqAllOpenOrdersAsync(self):
             self.requests += 1
+            return []
+
+        async def reqPositionsAsync(self):
+            self.position_requests += 1
             return []
 
     client = SyncClient()
@@ -401,6 +406,9 @@ async def test_open_orders_are_unavailable_during_and_after_failed_sync(reconnec
     try:
         with pytest.raises(ConnectionError, match="synchronization"):
             await adapter.open_orders()
+        with pytest.raises(ConnectionError, match="synchronization"):
+            await adapter.execution_positions()
+        assert client.position_requests == 0
         with pytest.raises(ConnectionError, match="synchronization"):
             await adapter.place_order(
                 Order("BHP.AX", "sell", 10, "stop-id", order_type="stop", stop_price=50)
@@ -425,6 +433,8 @@ async def test_open_orders_are_unavailable_during_and_after_failed_sync(reconnec
         await connect()
         assert await adapter.open_orders() == []
         assert client.requests == 1
+        assert await adapter.execution_positions() == []
+        assert client.position_requests == 1
     finally:
         await adapter.disconnect()
 

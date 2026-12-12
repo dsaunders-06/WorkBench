@@ -86,6 +86,9 @@ connection fences off callbacks from the old transport.
 A02 exit release and captured-stop recovery keep their order inventory
 and position checks within the same broker session. A reconnect during
 preflight forces a fresh read before any order may be sent.
+A captured recovery plan can clear for flatness only after a completed
+same-session position request reports one QAT-owned zero for the symbol.
+An omitted, foreign or ambiguous holding keeps the plan pending.
 The approved in-place GTC renewal path continues to require exact broker
 terms and human sign-off. [Watchdog design and scope](../docs/PROTECTION_WATCHDOG.md)
 

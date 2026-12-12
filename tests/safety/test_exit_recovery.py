@@ -1409,3 +1409,72 @@ async def test_exit_will_not_use_protection_evidence_from_before_reconnect(
     assert broker.sent == []
     assert broker.cancelled == (["target", "stop"] if after_cancel else [])
     assert original in broker.legs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache", ["missing", "foreign", "cached-zero"])
+async def test_a02_recovery_retains_plan_without_completed_flat_evidence(tmp_path, cache):
+    broker = ExitBroker()
+    broker.legs = []
+    broker._positions = {}
+    if cache == "foreign":
+        broker._positions["AAA"] = Position("AAA", 100, 90, qat_holding=False)
+    elif cache == "cached-zero":
+        broker._positions["AAA"] = Position("AAA", 0, 0)
+    oms = make_oms(broker, tmp_path)
+    store = oms._exit_recovery
+    assert store is not None
+    captured = ExitRecovery("AAA", 100, 90)
+    store.put(captured)
+
+    await oms.recover_exit_protection()
+
+    assert ExitRecoveryStore(store.path).plans == {"AAA": captured}
+    assert broker.sent == []
+    assert broker.cancelled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "proof",
+    ["flat", "missing", "foreign", "ambiguous", "timeout", "changed-session", "no-session"],
+)
+async def test_a02_flat_clearance_requires_same_session_completed_position(
+    tmp_path, monkeypatch, proof
+):
+    broker = ExitBroker()
+    broker.legs = []
+    broker._positions = {}
+    session = 10
+    requested = 0
+
+    async def execution_positions():
+        nonlocal session, requested
+        requested += 1
+        if proof == "timeout":
+            raise TimeoutError("position snapshot did not complete")
+        if proof == "changed-session":
+            session += 1
+        if proof == "missing":
+            return []
+        if proof == "ambiguous":
+            return [Position("AAA", 0, 0), Position("AAA", 15, 90, qat_holding=False)]
+        return [Position("AAA", 0, 0, qat_holding=proof != "foreign")]
+
+    monkeypatch.setattr(broker, "execution_positions", execution_positions, raising=False)
+    if proof != "no-session":
+        monkeypatch.setattr(broker, "open_order_session", lambda: session, raising=False)
+    oms = make_oms(broker, tmp_path)
+    store = oms._exit_recovery
+    assert store is not None
+    captured = ExitRecovery("AAA", 100, 90)
+    store.put(captured)
+    latch_execution_hold(oms)
+
+    await oms.recover_exit_protection()
+
+    assert ExitRecoveryStore(store.path).plans == ({} if proof == "flat" else {"AAA": captured})
+    assert requested == 1
+    assert broker.sent == []
+    assert broker.cancelled == []
+    assert oms.kill_switch.tripped
