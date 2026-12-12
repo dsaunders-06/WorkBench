@@ -121,30 +121,28 @@ async def test_two_concurrent_open_order_reads_both_complete():
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_read_does_not_strand_the_next_caller():
-    """One dead call must cost one poll, not every poll after it.
-
-    The first caller gets no answer and must hit its own deadline; the second
-    must then be able to ask and be answered normally. If serialisation let the
-    failure hold the lock, this is where it would show.
-    """
+async def test_open_order_read_waits_for_a_timed_out_request_to_drain():
     client = _SharedKeyClient()
     adapter = _adapter(client)
 
-    async def _answer_only_the_second() -> None:
-        while client.requests_received < 2:
-            await asyncio.sleep(0.005)
-        client.open_order_end()
-
-    gateway = asyncio.create_task(_answer_only_the_second())
     first = asyncio.create_task(adapter.open_orders())
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
+    assert client.requests_received == 1
     second = asyncio.create_task(adapter.resting_stop_orders())
 
     with pytest.raises(TimeoutError):
         await first
-    assert await second == {}
-    gateway.cancel()
+    with pytest.raises(RuntimeError, match="still pending"):
+        await second
+    assert client.requests_received == 1
+
+    # Consume the older End before starting a new open-order request.
+    client.open_order_end()
+    fresh = asyncio.create_task(adapter.resting_stop_orders())
+    await asyncio.sleep(0)
+    assert client.requests_received == 2
+    client.open_order_end()
+    assert await fresh == {}
 
 
 def test_every_open_order_read_goes_through_the_serialising_helper():
