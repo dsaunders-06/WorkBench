@@ -365,6 +365,13 @@ class IBAdapter:
                 broker_order_id=int(getattr(leg, "orderId", 0) or 0),
                 perm_id=int(getattr(leg, "permId", 0) or getattr(status, "permId", 0) or 0),
             )
+            expiry_store = getattr(self, "_gtc_expiry", None)
+            if (
+                expiry_store is not None
+                and str(getattr(leg, "orderType", "")).upper() in {"STP", "STP LMT"}
+                and str(getattr(leg, "tif", "")).upper() == "GTC"
+            ):
+                expiry_store.mark_placed(ref, datetime.now(ZoneInfo("Australia/Sydney")))
         except (KeyError, OSError):
             logger.exception(
                 "Could not persist or update broker leg %s identity after transmission; "
@@ -1127,6 +1134,23 @@ class IBAdapter:
             and leg.perm_id == perm_id
         )
 
+    def owns_resting_order(self, order: RestingOrder) -> bool:
+        """Proof that a translated order matches a durable QAT leg identity."""
+        store = self._pending_legs
+        if store is None or not order.order_ref or not order.perm_id or not order.broker_order_id:
+            return False
+        leg = store.legs.get(order.order_ref)
+        return bool(
+            leg is not None
+            and leg.resolved
+            and leg.symbol == order.symbol
+            and leg.account == order.account == self.settings.ibkr_account_id
+            and leg.client_id == order.owner_client_id == self.settings.ibkr_client_id
+            and leg.con_id == order.con_id
+            and leg.broker_order_id == order.broker_order_id
+            and leg.perm_id == order.perm_id
+        )
+
     async def foreign_order_reason(self, symbol: str) -> str | None:
         """Block exposure until DS clears any observed foreign-order quarantine."""
         trades = await self._all_open_orders()
@@ -1229,10 +1253,14 @@ class IBAdapter:
 
         resting: dict[str, RestingStopOrder] = {}
         observed_stops: list[RestingStopOrder] = []
+        owned_stops: list[RestingStopOrder] = []
         for trade in trades:
             stop = from_ib_resting_stop(trade, self.settings.market)
             if stop is None:
                 continue
+            # All visible stops need an age warning, including TWS/manual legs.
+            # Ownership below still determines what may count as QAT protection.
+            observed_stops.append(stop)
             if (
                 self.settings.ibkr_account_id
                 and not self.read_only
@@ -1246,7 +1274,7 @@ class IBAdapter:
                     stop.symbol,
                 )
                 continue
-            observed_stops.append(stop)
+            owned_stops.append(stop)
             existing = resting.get(stop.symbol)
             if existing is None:
                 resting[stop.symbol] = stop
@@ -1266,19 +1294,23 @@ class IBAdapter:
             )
         expiry_store = getattr(self, "_gtc_expiry", None)
         if expiry_store is not None:
-            expiry_store.record(observed_stops)
+            expiry_store.record(observed_stops, owned_stops=owned_stops)
             today = datetime.now(ZoneInfo("Australia/Sydney")).date()
-            for stop in observed_stops:
-                remaining = (stop.auto_cancel_date - today).days if stop.auto_cancel_date else None
-                if remaining is None or remaining <= 30:
-                    logger.critical(
-                        "OPERATOR ACTION REQUIRED: QAT stop %s (%s) has %s auto-cancel days "
-                        "remaining; approve an in-place GTC renewal before expiry",
-                        stop.symbol,
-                        stop.order_id,
-                        remaining if remaining is not None else "unknown",
-                    )
+            for alert in expiry_store.due_alerts(today):
+                logger.critical(
+                    "OPERATOR ACTION REQUIRED: stop %s (%s) approaches its expected "
+                    "GTC cancellation or has unknown placement age; verify protection "
+                    "and decide the exit with DS",
+                    alert["symbol"],
+                    alert["order_id"],
+                )
         return resting
+
+    def last_owned_protection(
+        self, symbol: str, order_ref: str | None = None
+    ) -> dict[str, object] | None:
+        store = self._gtc_expiry
+        return store.last_owned_stop(symbol, order_ref) if store is not None else None
 
     async def resting_stops(self) -> dict[str, float]:
         """Symbol to stop price, from the one scan `resting_stop_orders` runs.
@@ -1675,6 +1707,18 @@ class IBAdapter:
             contract = to_ib_contract(order.symbol, self.settings.market)
             for leg in touched:
                 self.ib_client.placeOrder(contract, leg)  # type: ignore[arg-type]
+                expiry_store = self._gtc_expiry
+                if (
+                    expiry_store is not None
+                    and str(getattr(leg, "orderType", "")).upper() in {"STP", "STP LMT"}
+                    and str(getattr(leg, "tif", "")).upper() == "GTC"
+                ):
+                    expiry_store.mark_modification_submitted(
+                        str(getattr(leg, "orderRef", "") or ""),
+                        float(getattr(leg, "auxPrice", 0) or 0),
+                        float(getattr(leg, "totalQuantity", 0) or 0),
+                        datetime.now(ZoneInfo("Australia/Sydney")),
+                    )
         return order
 
     @staticmethod

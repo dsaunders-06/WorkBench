@@ -72,6 +72,14 @@ positions reconcile. The override journal is durable before the hold is
 removed. Order flow stays halted until a separate operator reset. Restart
 requires the journal record to corroborate a stored override.
 
+### Watchdog integration review
+
+The protective-stop watchdog is disabled in normal application wiring.
+A saved watchdog restoration plan stays held during restart recovery.
+An existing exit handoff can still restore its captured stop after a halt.
+The approved in-place GTC renewal path continues to require exact broker
+terms and human sign-off. [Watchdog design and scope](../docs/PROTECTION_WATCHDOG.md)
+
 ## 3. Risk & Execution Guardrails
 - No look-ahead bias in signal or indicator calculations.
 - Explicit handling for missing bars (`NaN`), zero-volume bars, and market gaps.
