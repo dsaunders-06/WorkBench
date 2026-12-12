@@ -1,3 +1,8 @@
 # Project Wiki Index
 
 - [Architecture & Rules](architecture.md)
+- 11 December 2026 — [IBKR execution evidence and late-response recovery](architecture.md#ibkr-execution-evidence)
+- 11 December 2026 — [Replay boundary, startup adoption and acknowledged-fill reconciliation](architecture.md#ibkr-execution-evidence)
+- 12 December 2026 — [Verified position snapshots and chronological fill recovery](architecture.md#ibkr-execution-evidence)
+- 12 December 2026 — [Acknowledged-buy reconciliation halt and reset evidence](architecture.md#ibkr-execution-evidence)
+- 12 December 2026 — [DS override for unavailable execution history or unreadable hold records](../docs/qat-execution-reconciliation-review-2026-12-12.md#ds-override)

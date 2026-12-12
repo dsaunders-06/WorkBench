@@ -22,11 +22,15 @@ either way.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import logging
+from dataclasses import asdict
 
 import pytest
 
-from qat.domain.risk_engine.kill_switch import KillSwitch
+from qat.domain.risk_engine.kill_switch import ExecutionReconciliationHold, KillSwitch
 
 
 def test_a_trip_survives_a_restart(tmp_path):
@@ -63,6 +67,74 @@ def test_a_reset_survives_a_restart_too(tmp_path):
     assert not KillSwitch(tmp_path).tripped
 
 
+def test_invalid_execution_hold_stays_latched_on_restart(tmp_path):
+    path = tmp_path / "kill_switch.json"
+    now = "2026-10-26T02:00:00+00:00"
+    path.write_text(
+        json.dumps(
+            {
+                "tripped": True,
+                "reason": "IBKR execution reconciliation mismatch",
+                "execution_holds": [
+                    {
+                        "symbol": "BHP.AX",
+                        "acknowledged_buys": [],
+                        "known_quantities": {},
+                        "since": now,
+                        "rebased_at": now,
+                        "observed_at": now,
+                        "difference": 5,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    restarted = KillSwitch(tmp_path)
+
+    assert restarted.tripped
+    assert "requirements could not be read" in (restarted.reason or "")
+    assert not restarted.reset("operator")
+
+
+@pytest.mark.parametrize("damage", ["malformed-entry", "oversized-quantity", "missing-journal"])
+def test_unreadable_override_preserves_readable_holds(tmp_path, damage):
+    path = tmp_path / "kill_switch.json"
+    now = "2026-10-26T02:00:00+00:00"
+    hold = ExecutionReconciliationHold("WOW.AX", {"buy-2": (5, 5)}, {}, now, now, now, 5)
+    saved = {"tripped": True, "reason": "IBKR execution reconciliation mismatch"}
+    if damage == "malformed-entry":
+        saved["execution_holds"] = [{"symbol": "BHP.AX"}, asdict(hold)]
+    elif damage == "oversized-quantity":
+        invalid = {**asdict(hold), "symbol": "BHP.AX", "difference": 10**1000}
+        saved["execution_holds"] = [invalid, asdict(hold)]
+    else:
+        saved["execution_holds"] = [asdict(hold)]
+        saved["last_execution_override_id"] = "missing-old-override"
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    evidence = tmp_path / "activity-statement.txt"
+    evidence.write_text("Statement resolves the unreadable portion only.", encoding="utf-8")
+    switch = KillSwitch(tmp_path)
+    assert switch.tripped
+    assert [item.symbol for item in switch.execution_holds] == ["WOW.AX"]
+
+    switch.override_execution_reconciliation(
+        operator="DS operator",
+        ds_approval_ref="DS-01",
+        reason="record-unreadable",
+        state_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        evidence_path=evidence,
+        evidence_sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),
+        evidence_reference="IBKR activity statement for unreadable case",
+        reconciliation_summary="Evidence resolves only the unreadable case.",
+    )
+
+    restarted = KillSwitch(tmp_path)
+    assert [item.symbol for item in restarted.execution_holds] == ["WOW.AX"]
+    assert not restarted.reset("DS operator")
+
+
 def test_no_data_dir_keeps_the_old_in_memory_behaviour(tmp_path):
     """Every existing test constructs `KillSwitch()` with no argument and must
     keep working untouched."""
@@ -72,16 +144,32 @@ def test_no_data_dir_keeps_the_old_in_memory_behaviour(tmp_path):
     assert not KillSwitch().tripped, "a memory-only switch must not leak between instances"
 
 
-def test_an_unreadable_state_file_does_not_stop_the_app(tmp_path, caplog):
-    """The wrong direction, so it is logged at ERROR rather than swallowed - but
-    an application that will not launch protects nothing at all."""
+def test_an_unreadable_state_file_starts_halted(tmp_path, caplog):
     (tmp_path / "kill_switch.json").write_text("{not json", encoding="utf-8")
 
     with caplog.at_level(logging.ERROR):
         switch = KillSwitch(tmp_path)
 
-    assert not switch.tripped
+    assert switch.tripped
+    assert not switch.reset("operator")
     assert "kill_switch" in caplog.text.lower() or "halt" in caplog.text.lower()
+
+
+def test_new_hold_preserves_unreadable_bytes_across_restart(tmp_path):
+    path = tmp_path / "kill_switch.json"
+    path.write_bytes(b"{truncated-state")
+    switch = KillSwitch(tmp_path)
+    now = "2026-10-26T02:00:00+00:00"
+    switch.require_execution_reconciliation(
+        ExecutionReconciliationHold("WOW.AX", {"buy-2": (5, 5)}, {}, now, now, now, 5)
+    )
+
+    assert base64.b64decode(json.loads(path.read_bytes())["unreadable_state_base64"]) == (
+        b"{truncated-state"
+    )
+    restarted = KillSwitch(tmp_path)
+    assert [item.symbol for item in restarted.execution_holds] == ["WOW.AX"]
+    assert not restarted.reset("operator")
 
 
 def test_the_runtime_gives_the_switch_somewhere_to_persist():

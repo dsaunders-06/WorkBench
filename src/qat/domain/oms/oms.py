@@ -59,7 +59,7 @@ from qat.domain.oms.resting_orders import (
     unjustified_resting_risk,
 )
 from qat.domain.risk_engine.engine import OrderCandidate, RiskEngine
-from qat.domain.risk_engine.kill_switch import KillSwitch
+from qat.domain.risk_engine.kill_switch import ExecutionReconciliationHold, KillSwitch
 
 logger = logging.getLogger(__name__)
 
@@ -105,16 +105,18 @@ class _AbsorbedFill:
     # False only for a record written before M53, which stored a timestamp and
     # no quantity. See _absorbed_from_json for why that must read as "finished".
     quantity_known: bool = True
+    symbol: str | None = None
+    side: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _FillReplaySnapshot:
     """One stable startup view used for both replay preparation and delivery."""
 
-    scan_started: datetime
     fills: tuple[BrokerFill, ...]
     missed: tuple[BrokerFill, ...]
     positions: tuple[tuple[str, float], ...]
+    watermark: datetime | None
 
 
 def _absorbed_from_json(entry: object) -> _AbsorbedFill:
@@ -153,6 +155,8 @@ def _absorbed_from_json(entry: object) -> _AbsorbedFill:
             # and it has to keep reading as "finished" rather than as "none of
             # it counted yet".
             quantity_known=bool(entry.get("quantity_known", quantity > 0.0)),
+            symbol=entry.get("symbol"),
+            side=entry.get("side"),
         )
     raise ValueError("unrecognised absorbed-fill record")
 
@@ -196,6 +200,9 @@ class OMS:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.broker = broker
+        self._execution_history_required = (
+            getattr(broker, "requires_execution_history", False) is True
+        )
         # The fourth injectable clock in the trading path, and the fourth for
         # the same reason (W2 step 6). `_load_fill_state` falls back to "now"
         # when there is no state file, which is every replay given its own
@@ -234,6 +241,9 @@ class OMS:
         self._orders: dict[str, Order] = {}
         self._exits_requiring_release: set[str] = set()
         self._filled_quantities: dict[str, float] = {}
+        self._ib_position_window: tuple[datetime, datetime] | None = None
+        self._ib_symbol_position_windows: dict[str, tuple[datetime, datetime]] = {}
+        self._acknowledged_fills: dict[str, float] = {}
         self._adopted_baseline: dict[str, float] = {}
         # Stops this session attached to its own entries, kept so the portfolio
         # governor can measure aggregate risk-at-stop without re-querying open
@@ -277,6 +287,8 @@ class OMS:
         self._fill_aliases: dict[str, str] = {}
         self._pending_fill_deliveries: dict[str, tuple[BrokerFill, str, bool]] = {}
         self._fill_delivery_lock = asyncio.Lock()
+        self._fill_scan_lock = asyncio.Lock()
+        self._reconciliation_lock = asyncio.Lock()
         # When an order THIS app sent was first seen partially filled (M70).
         # In memory only, and deliberately: it exists to widen one query window
         # while a fill is outstanding, and an order still filling across a
@@ -1139,6 +1151,7 @@ class OMS:
             order_type=order_type,
             limit_price=limit_price,
             auction_open=auction_open,
+            created_at=self._now(),
         )
         self._orders[order.order_id] = order
         self._record(order, "proposed", "awaiting sign-off")
@@ -1474,6 +1487,16 @@ class OMS:
                     await self._recover_exit_protection_locked(order.symbol)
                     return order
 
+        # Account, price and protection checks can yield to reconciliation.
+        if self.kill_switch.tripped and not recovering:
+            order.status = "rejected"
+            self._record(
+                order, "rejected", f"kill-switch tripped: {self.kill_switch.reason}", operator
+            )
+            if order.side == "sell":
+                await self._recover_exit_protection_locked(order.symbol)
+            return order
+
         # The broker decides whether this is transmitted, not us (M31a).
         #
         # `order.status = "transmitted"` used to run BEFORE the call, so when
@@ -1657,6 +1680,19 @@ class OMS:
                     "broker reports execution without complete quantity/price evidence"
                 )
             return
+        if self._execution_history_required:
+            # IBKR orderStatus confirms quantity and price but carries no
+            # execution timestamp. The durable order remains available to the
+            # fill scan, which will account it using reqExecutions.
+            self.kill_switch.invalidate_execution_reconciliation()
+            if not all(math.isfinite(value) and value > 0 for value in (quantity, price)):
+                self.kill_switch.trip("invalid broker execution quantity or price")
+                return
+            if quantity > order.quantity + _POSITION_EPSILON:
+                self.kill_switch.trip("broker execution conflicts with its order")
+                return
+            self._acknowledged_fills[self.canonical_order_id(order.order_id)] = quantity
+            return
         accounted = await self._account_execution(
             BrokerFill(order.order_id, order.symbol, order.side, quantity, price, self._now()),
             operator=operator,
@@ -1760,8 +1796,9 @@ class OMS:
             elif abs(self._filled_quantities[fill.symbol]) < _POSITION_EPSILON:
                 self._position_stops.pop(fill.symbol, None)
         if order is not None:
-            order.filled_quantity = raw.quantity
-            order.filled_price = raw.price
+            if not self._execution_history_required or raw.quantity >= (order.filled_quantity or 0):
+                order.filled_quantity = raw.quantity
+                order.filled_price = raw.price
             self._close_out_own_order(raw)
         logger.warning(
             "BROKER-SIDE FILL absorbed: %s %g %s at %.4f (order %s)",
@@ -1817,7 +1854,11 @@ class OMS:
         # prior receipt and the outstanding delivery, never the tentative total.
         prior_absorbed = dict(self._absorbed_fills)
         self._absorbed_fills[canonical] = _AbsorbedFill(
-            filled_at=raw.filled_at, quantity=raw.quantity, price=raw.price
+            filled_at=raw.filled_at,
+            quantity=raw.quantity,
+            price=raw.price,
+            symbol=raw.symbol,
+            side=raw.side,
         )
         for alias, target in self._fill_aliases.items():
             if target == canonical:
@@ -1838,6 +1879,9 @@ class OMS:
                 self.kill_switch.trip("confirmed broker fill receipt could not be persisted")
                 self._fill_delivery_failed = True
                 return None
+        acknowledged = self._acknowledged_fills.get(canonical)
+        if acknowledged is not None and raw.quantity + _POSITION_EPSILON >= acknowledged:
+            self._acknowledged_fills.pop(canonical, None)
         return fill
 
     async def _costing_price(self, order: Order) -> float | None:
@@ -2078,7 +2122,13 @@ class OMS:
         the conservative rule is unchanged. The difference is that it is now
         reached by evidence rather than by assumption.
         """
+        self.kill_switch.invalidate_execution_reconciliation()
+        adoption_started = self._now()
         adopted = {pos.symbol: pos.quantity for pos in await self._qat_positions()}
+        if self._execution_history_required:
+            self._ib_position_window = (adoption_started, self._now())
+            self._ib_symbol_position_windows.clear()
+            self._acknowledged_fills.clear()
         self._report_anomalies_that_moved_again(adopted)
         self._filled_quantities = dict(adopted)
         self._adopted_baseline = dict(adopted)
@@ -2370,6 +2420,14 @@ class OMS:
         """Broker positions proven to belong to QAT; foreign rows stay visible elsewhere."""
         return [pos for pos in await self.broker.positions() if pos.qat_holding]
 
+    async def _positions_for_fill_rebase(self) -> list[Position]:
+        if not self._execution_history_required:
+            return await self._qat_positions()
+        reader = getattr(self.broker, "execution_positions", None)
+        if not callable(reader):
+            raise RuntimeError("Cannot verify the IBKR position baseline")
+        return [pos for pos in await reader() if pos.qat_holding]
+
     async def _broker_quantity(self, symbol: str) -> float | None:
         """What the broker says is held, or None if it cannot be asked.
 
@@ -2610,7 +2668,8 @@ class OMS:
         # a second time. That direction DOUBLE-records a closed trade, where the
         # watermark bug merely lost one, and a duplicate is what trips the
         # kill-switch.
-        cutoff = self._now() - _ABSORBED_ID_RETENTION
+        # A scan held at an earlier watermark may still return those receipts.
+        cutoff = min(self._now() - _ABSORBED_ID_RETENTION, self._last_fill_scan)
         self._absorbed_fills = {
             order_id: seen
             for order_id, seen in self._absorbed_fills.items()
@@ -2630,6 +2689,8 @@ class OMS:
                     # _absorbed_from_json exists to close, reintroduced through
                     # the save path because only the load path was fixed.
                     "quantity_known": seen.quantity_known,
+                    "symbol": seen.symbol,
+                    "side": seen.side,
                 }
                 for order_id, seen in self._absorbed_fills.items()
             },
@@ -2705,28 +2766,33 @@ class OMS:
         mutated while this is assembled.  A fill after the final read remains
         above ``scan_started`` and is handled by the next normal sweep.
         """
+        if not self._persist_ib_replay_boundary():
+            return None
         source = getattr(self.broker, "recent_fills", None)
         if source is None:
             return _FillReplaySnapshot(
-                scan_started=self._now(),
                 fills=(),
                 missed=(),
                 positions=tuple(sorted(self._filled_quantities.items())),
+                watermark=None if self._execution_history_required else self._now(),
             )
 
         floor = self._fill_query_floor()
         symbols = self._symbols_to_watch_for_fills()
+        pending = tuple(fill for fill, _, _ in self._pending_fill_deliveries.values())
         for attempt in range(1, _STARTUP_REPLAY_SNAPSHOT_ATTEMPTS + 1):
             scan_started = self._now()
             try:
                 positions_before = {
                     position.symbol: position.quantity for position in await self._qat_positions()
                 }
-                fills_first = _latest_cumulative_fills(await source(floor, symbols))
+                first_batch = await source(floor, symbols)
+                fills_first = self._fill_rows_for_delivery(first_batch, pending)
                 positions_middle = {
                     position.symbol: position.quantity for position in await self._qat_positions()
                 }
-                fills_second = _latest_cumulative_fills(await source(floor, symbols))
+                second_batch = await source(floor, symbols)
+                fills_second = self._fill_rows_for_delivery(second_batch, pending)
                 positions_after = {
                     position.symbol: position.quantity for position in await self._qat_positions()
                 }
@@ -2739,16 +2805,18 @@ class OMS:
                 and fills_first == fills_second
             ):
                 missed: list[BrokerFill] = []
-                for raw in fills_second:
+                for raw in _latest_cumulative_fills(fills_second):
                     if self._is_foreign_unrecorded(raw):
                         delta = self._unabsorbed_part(raw)
                         if delta is not None:
                             missed.append(delta)
                 return _FillReplaySnapshot(
-                    scan_started=scan_started,
-                    fills=tuple(fills_second),
+                    # A pending sell may appear between capture and delivery.
+                    # Retain IBKR rows so its required buy prefix can be kept.
+                    fills=tuple(second_batch if self._execution_history_required else fills_second),
                     missed=tuple(missed),
                     positions=tuple(sorted(positions_after.items())),
+                    watermark=None if self._execution_history_required else scan_started,
                 )
 
             logger.warning(
@@ -2844,6 +2912,14 @@ class OMS:
         floor = self._last_fill_scan - timedelta(seconds=1)
         stamps = [seen.filled_at for seen in self._absorbed_fills.values()]
         stamps.extend(self._own_partial_fill_stamps.values())
+        if self._execution_history_required:
+            stamps.extend(
+                datetime.fromisoformat(hold.since) for hold in self.kill_switch.execution_holds
+            )
+            for order_id, order in self._orders.items():
+                known = self._absorbed_fills.get(self.canonical_order_id(order_id))
+                if (order.filled_quantity or 0.0) > (known.quantity if known else 0.0):
+                    stamps.append(order.created_at)
         if stamps:
             # A second before, because the brokers' filters are exclusive and an
             # order's remainder carries the same stamp as its first piece.
@@ -2881,6 +2957,175 @@ class OMS:
         increment_value = (fill.price * fill.quantity) - (prior.price * prior.quantity)
         price = increment_value / delta if delta > 0 else fill.price
         return replace(fill, quantity=delta, price=price)
+
+    def _persist_ib_replay_boundary(self) -> bool:
+        path = self._fill_state_path
+        if self._execution_history_required and path is not None and not path.exists():
+            if not self._save_fill_state():
+                self.kill_switch.trip("IBKR execution replay boundary could not be persisted")
+                return False
+        return True
+
+    def _valid_fill_rows(self, fills: list[BrokerFill]) -> list[BrokerFill]:
+        if not self._execution_history_required:
+            return fills
+        valid = []
+        for fill in fills:
+            if not all(math.isfinite(value) and value > 0 for value in (fill.quantity, fill.price)):
+                continue
+            increment = fill.execution_quantity
+            if (
+                increment is None
+                or not math.isfinite(increment)
+                or increment <= 0.0
+                or increment > fill.quantity + _POSITION_EPSILON
+            ):
+                continue
+            valid.append(fill)
+        if len(valid) != len(fills):
+            self.kill_switch.trip("invalid broker execution quantity or price")
+        return valid
+
+    def _contiguous_fill_rows(self, fills: list[BrokerFill]) -> list[BrokerFill]:
+        """Defer a cumulative row if the preceding shares are missing."""
+        covered: dict[str, tuple[float, float]] = {}
+        invalid: set[str] = set()
+        contiguous: list[BrokerFill] = []
+        for fill in sorted(fills, key=lambda fill: (fill.filled_at, fill.quantity)):
+            order_id = self._canonical_execution_id(fill)
+            if order_id in invalid:
+                continue
+            prior = self._absorbed_fills.get(order_id)
+            previous, cost = covered.get(
+                order_id, (prior.quantity, prior.quantity * prior.price) if prior else (0.0, 0.0)
+            )
+            increment = fill.execution_quantity
+            if increment is not None and fill.quantity - increment > previous + _POSITION_EPSILON:
+                continue
+            if fill.quantity > previous + _POSITION_EPSILON:
+                if (
+                    increment is not None
+                    and fill.quantity - increment < previous - _POSITION_EPSILON
+                ):
+                    invalid.add(order_id)
+                    self.kill_switch.trip("IBKR execution overlaps the known cumulative quantity")
+                    continue
+                notional = fill.quantity * fill.price
+                if not math.isfinite(notional) or notional <= cost:
+                    invalid.add(order_id)
+                    self.kill_switch.trip(
+                        "broker cumulative execution implies invalid incremental price"
+                    )
+                    continue
+                covered[order_id] = (fill.quantity, notional)
+            contiguous.append(fill)
+        return contiguous
+
+    def _position_read_phase(self, fill: BrokerFill) -> int:
+        window = self._ib_symbol_position_windows.get(fill.symbol, self._ib_position_window)
+        if window is None or fill.filled_at > window[1]:
+            return 1
+        return -1 if fill.filled_at < window[0] else 0
+
+    def _fill_rows_for_delivery(
+        self, fills: list[BrokerFill], pending: tuple[BrokerFill, ...] = ()
+    ) -> list[BrokerFill]:
+        valid = self._valid_fill_rows(fills)
+        if not self._execution_history_required:
+            return _latest_cumulative_fills(valid)
+        pending_keys = {(self._canonical_execution_id(fill), fill.quantity) for fill in pending}
+        pending_orders = {order_id for order_id, _ in pending_keys}
+        pending_sell_symbols = {fill.symbol for fill in pending if fill.side == "sell"}
+        valid = [
+            fill
+            for fill in valid
+            if (self._canonical_execution_id(fill), fill.quantity) not in pending_keys
+        ] + list(pending)
+        valid = self._contiguous_fill_rows(valid)
+        separate = [
+            fill
+            for fill in valid
+            if self._canonical_execution_id(fill) in pending_orders
+            or self._position_read_phase(fill) == 0
+            or (fill.side == "buy" and fill.symbol in pending_sell_symbols)
+        ]
+        separate_rows = set(separate)
+        grouped = [fill for fill in valid if fill not in separate_rows]
+        # Collapse only within a side of the adoption window. Collapsing
+        # across it assigns pre-adoption shares to the post-adoption delta.
+        before = _latest_cumulative_fills(
+            fill for fill in grouped if self._position_read_phase(fill) < 0
+        )
+        after = _latest_cumulative_fills(
+            fill for fill in grouped if self._position_read_phase(fill) > 0
+        )
+        return sorted(before + separate + after, key=lambda fill: (fill.filled_at, fill.quantity))
+
+    async def _resolve_adoption_overlap(self, fills: list[BrokerFill]) -> tuple[set[str], set[str]]:
+        """Rebaseline only holdings reconciled by an overlapping execution prefix."""
+        symbols = {fill.symbol for fill in fills if self._position_read_phase(fill) <= 0}
+        if not symbols:
+            return set(), set()
+
+        cumulative: dict[str, float] = {}
+        overlaps: dict[str, list[tuple[BrokerFill, float]]] = {}
+        after: dict[str, float] = {}
+        for fill in fills:
+            if fill.symbol not in symbols or not self._is_foreign_unrecorded(fill):
+                continue
+            order_id = self._canonical_execution_id(fill)
+            prior = self._absorbed_fills.get(order_id)
+            previous = cumulative.get(order_id, prior.quantity if prior else 0.0)
+            if fill.quantity <= previous + _POSITION_EPSILON:
+                continue
+            cumulative[order_id] = fill.quantity
+            signed = (fill.quantity - previous) * (1 if fill.side == "buy" else -1)
+            phase = self._position_read_phase(fill)
+            if phase <= 0:
+                overlaps.setdefault(fill.symbol, []).append((fill, signed))
+            elif phase > 0:
+                after[fill.symbol] = after.get(fill.symbol, 0.0) + signed
+
+        if not overlaps:
+            return set(), set()
+        read_started = self._now()
+        try:
+            positions = {
+                pos.symbol: pos.quantity for pos in await self._positions_for_fill_rebase()
+            }
+        except Exception:
+            logger.exception("Could not resolve executions overlapping position adoption")
+            self.kill_switch.trip("IBKR execution overlaps an unverified position snapshot")
+            return set(), set(overlaps)
+
+        position_window = (read_started, self._now())
+        rebased: dict[str, float] = {}
+        unresolved: set[str] = set()
+        for symbol, rows in overlaps.items():
+            expected = self._filled_quantities.get(symbol, 0.0) + after.get(symbol, 0.0)
+            expected += sum(delta for _, delta in rows)
+            actual = positions.get(symbol, 0.0)
+            matches = [0] if abs(expected - actual) <= _POSITION_EPSILON else []
+            for index, (_, delta) in enumerate(rows, start=1):
+                expected -= delta
+                if abs(expected - actual) <= _POSITION_EPSILON:
+                    matches.append(index)
+            if matches:
+                # The fresh position may also include a report omitted from
+                # this response. Move the baseline with the quantity, so a
+                # late execution is recorded without applying its shares again.
+                rebased[symbol] = actual
+            else:
+                unresolved.add(symbol)
+        if unresolved:
+            logger.warning("Ambiguous IBKR adoption overlap for %s", ", ".join(sorted(unresolved)))
+            self.kill_switch.trip("IBKR executions could not be reconciled with position adoption")
+        for symbol, actual in rebased.items():
+            self._filled_quantities[symbol] = actual
+            if abs(actual) <= _POSITION_EPSILON:
+                self._position_stops.pop(symbol, None)
+            self._ib_symbol_position_windows[symbol] = position_window
+        return set(rebased), unresolved
 
     def watch_symbols_for_fills(self, symbols: Iterable[str]) -> None:
         """Symbols to ask about even though nothing here tracks a position in
@@ -2920,6 +3165,8 @@ class OMS:
         # And anything a caller believes it held but this process has no record
         # of - see watch_symbols_for_fills.
         symbols.update(self._fill_watch_hint)
+        symbols.update(fill.symbol for fill, _, _ in self._pending_fill_deliveries.values())
+        symbols.update(hold.symbol for hold in self.kill_switch.execution_holds)
         return sorted(symbols)
 
     async def absorb_broker_fills(
@@ -2936,21 +3183,33 @@ class OMS:
         consumers persist the same fill identity so an interrupted delivery is
         safe to replay without duplicating a sibling write that already landed.
         """
+        async with self._fill_scan_lock:
+            self.kill_switch.invalidate_execution_reconciliation()
+            return await self._absorb_broker_fills(record_only, replay_snapshot)
+
+    async def _absorb_broker_fills(
+        self, record_only: bool, replay_snapshot: _FillReplaySnapshot | None
+    ) -> list[BrokerFill]:
+        if not self._persist_ib_replay_boundary():
+            return []
         self._fill_delivery_failed = False
         replayed: list[BrokerFill] = []
-        for _fill_id, (pending, operator, pending_record_only) in list(
-            self._pending_fill_deliveries.items()
+        pending_deliveries = tuple(self._pending_fill_deliveries.values())
+        for pending, operator, pending_record_only in (
+            () if self._execution_history_required else pending_deliveries
         ):
             delivered = await self._account_execution(
-                pending, record_only=pending_record_only, operator=operator
+                pending,
+                record_only=(
+                    pending_record_only or record_only or self._position_read_phase(pending) < 0
+                ),
+                operator=operator,
             )
             if delivered is not None:
                 replayed.append(delivered)
             if self._fill_delivery_failed:
                 return replayed
         source = getattr(self.broker, "recent_fills", None)
-        if replay_snapshot is None and source is None:
-            return replayed
         # Taken BEFORE the query, and it is the value the watermark becomes
         # (M88). A stamp taken after the pass excludes everything that executed
         # during it: the query has already been answered, and the next floor
@@ -2964,17 +3223,24 @@ class OMS:
         # then behind it forever. Measured - 99 sweeps, every one returning
         # nothing, against a stop that had demonstrably fired.
         if replay_snapshot is not None:
-            scan_started = replay_snapshot.scan_started
             fills = list(replay_snapshot.fills)
+            watermark = replay_snapshot.watermark
         else:
             scan_started = self._now()
-            if source is None:
-                return replayed
+            watermark = None if self._execution_history_required or source is None else scan_started
             try:
-                fills = await source(self._fill_query_floor(), self._symbols_to_watch_for_fills())
+                fills = (
+                    await source(self._fill_query_floor(), self._symbols_to_watch_for_fills())
+                    if source is not None
+                    else []
+                )
             except Exception:
                 logger.exception("Could not read recent broker fills")
-                return replayed
+                fills = []
+                watermark = None
+            # A later valid IBKR execution does not prove that earlier rows
+            # were returned. Re-query from the durable boundary and deduplicate
+            # with the cumulative receipts instead of advancing past omissions.
 
         # IBKR returns one Fill per EXECUTION; the retired broker returned one
         # order object per order. Both carry the order's CUMULATIVE quantity, so the
@@ -2988,10 +3254,43 @@ class OMS:
         # trades toward 20 and 30, so that is not a cosmetic problem.
         #
         # One entry per order id is unchanged by the collapse.
-        fills = _latest_cumulative_fills(fills)
+        pending_by_order = (
+            {
+                (self._canonical_execution_id(fill), fill.quantity): (operator, pending_record_only)
+                for fill, operator, pending_record_only in pending_deliveries
+            }
+            if self._execution_history_required
+            else {}
+        )
+        pending_rows = tuple(fill for fill, _, _ in pending_deliveries) if pending_by_order else ()
+        if replay_snapshot is None or self._execution_history_required:
+            fills = self._fill_rows_for_delivery(fills, pending_rows)
+        rebased, unresolved = (
+            await self._resolve_adoption_overlap(fills) if not record_only else (set(), set())
+        )
+
+        replay_positions = None
+        replay_window = None
+        if (
+            record_only
+            and self._execution_history_required
+            and any(self._unabsorbed_part(fill) is not None for fill in fills)
+        ):
+            read_started = self._now()
+            try:
+                replay_positions = {
+                    pos.symbol: pos.quantity for pos in await self._positions_for_fill_rebase()
+                }
+            except Exception:
+                logger.exception("Could not verify the IBKR position baseline for replay")
+                self.kill_switch.trip("IBKR position baseline could not be refreshed for replay")
+                return []
+            replay_window = (read_started, self._now())
 
         absorbed: list[BrokerFill] = list(replayed)
         for raw in fills:
+            if raw.symbol in unresolved:
+                continue
             canonical = self._canonical_execution_id(raw)
             if (
                 raw.app_order_id or canonical != raw.order_id
@@ -3001,9 +3300,24 @@ class OMS:
             if not self._is_foreign_unrecorded(raw):
                 self._close_out_own_order(raw)
                 continue
-            fill = await self._account_execution(raw, record_only=record_only)
+            # Executions before the position read are already represented in
+            # the adopted quantities, even if their reports arrived later.
+            already_in_positions = raw.symbol in rebased or self._position_read_phase(raw) < 0
+            operator, pending_record_only = pending_by_order.get(
+                (canonical, raw.quantity), ("broker", False)
+            )
+            fill = await self._account_execution(
+                raw,
+                record_only=record_only or already_in_positions or pending_record_only,
+                operator=operator,
+            )
             if fill is not None:
                 absorbed.append(fill)
+            if self._fill_delivery_failed:
+                break
+
+        if absorbed and replay_positions is not None:
+            await self._resync_tracked_quantities(replay_positions, replay_window)
 
         if self._fill_delivery_failed:
             # Leave both the watermark and cumulative receipt file untouched.
@@ -3011,7 +3325,7 @@ class OMS:
             # subscriber is repaired.
             return absorbed
 
-        if record_only and absorbed:
+        if record_only and absorbed and not self._execution_history_required:
             # The M50 trap, and why this is not simply "persist the watermark".
             # These executions happened before this process read the account, so
             # `_filled_quantities` ALREADY reflects them - applying them again
@@ -3024,17 +3338,13 @@ class OMS:
             # other - the quantities are simply re-read from the broker, which
             # is the only thing that actually knows.
             await self._resync_tracked_quantities(
-                dict(replay_snapshot.positions) if replay_snapshot is not None else None
+                dict(replay_snapshot.positions) if replay_snapshot is not None else None,
             )
 
-        # Advanced and persisted only after the pass, so a crash mid-loop
-        # replays rather than skips - and `_absorbed_fills` is what makes a
-        # replay safe to repeat. The VALUE is the instant the pass began rather
-        # than the instant it ended (M88): an end stamp replays nothing and
-        # skips whatever executed while the pass ran. A begin stamp replays
-        # strictly more, which is the same property the crash argument relies
-        # on, so this strengthens that reasoning rather than weakening it.
-        self._last_fill_scan = scan_started
+        # Advance only after delivery. An inconclusive scan keeps the prior
+        # floor, and a crash can repeat the pass using the cumulative receipts.
+        if watermark is not None:
+            self._last_fill_scan = max(self._last_fill_scan, watermark)
         if self._save_fill_state():
             self._prune_completed_order_identities()
         return absorbed
@@ -3222,7 +3532,11 @@ class OMS:
                 )
             )
 
-    async def _resync_tracked_quantities(self, observed: dict[str, float] | None = None) -> None:
+    async def _resync_tracked_quantities(
+        self,
+        observed: dict[str, float] | None = None,
+        position_window: tuple[datetime, datetime] | None = None,
+    ) -> None:
         """Re-reads the position baseline from the broker after a replay.
 
         Deliberately quiet, unlike `adopt_broker_positions`: adoption is the
@@ -3236,6 +3550,9 @@ class OMS:
                 logger.exception("Could not re-read positions after replaying missed executions")
                 return
             observed = {pos.symbol: pos.quantity for pos in positions}
+        if self._execution_history_required and position_window is not None:
+            self._ib_position_window = position_window
+            self._ib_symbol_position_windows.clear()
         self._filled_quantities = dict(observed)
         held = set(self._filled_quantities)
         for symbol in [s for s in self._position_stops if s not in held]:
@@ -3303,7 +3620,146 @@ class OMS:
             remainders[order.symbol] = remainders.get(order.symbol, 0.0) + float(order.quantity)
         return remainders
 
+    def _hold_ambiguous_rebase(self, symbol: str, difference: float) -> None:
+        """Name a plausible omitted pair without using acknowledgements as position evidence."""
+        window = self._ib_symbol_position_windows.get(symbol, self._ib_position_window)
+        if window is None or difference < _POSITION_EPSILON:
+            return
+        buys: dict[str, tuple[float, float]] = {}
+        created: list[datetime] = []
+        for order_id, quantity in self._acknowledged_fills.items():
+            order = self._order_the_broker_calls(order_id)
+            if (
+                order is None
+                or order.symbol != symbol
+                or order.side != "buy"
+                or order.created_at > window[1]
+            ):
+                continue
+            prior = self._absorbed_fills.get(order_id)
+            remaining = quantity - (prior.quantity if prior else 0.0)
+            if remaining > _POSITION_EPSILON:
+                buys[order_id] = (quantity, remaining)
+                created.append(order.created_at)
+        if (
+            not buys
+            or abs(sum(missing for _, missing in buys.values()) - difference) > _POSITION_EPSILON
+        ):
+            return
+        self.kill_switch.require_execution_reconciliation(
+            ExecutionReconciliationHold(
+                symbol=symbol,
+                acknowledged_buys=buys,
+                known_quantities={
+                    order_id: receipt.quantity if receipt.quantity_known else None
+                    for order_id, receipt in self._absorbed_fills.items()
+                },
+                since=min(self._last_fill_scan, min(created)).isoformat(),
+                rebased_at=window[1].isoformat(),
+                observed_at=self._now().isoformat(),
+                difference=difference,
+            )
+        )
+
+    def _execution_hold_has_receipts(
+        self,
+        hold: ExecutionReconciliationHold,
+        fills: list[BrokerFill],
+    ) -> bool:
+        since = datetime.fromisoformat(hold.since)
+        rebased = datetime.fromisoformat(hold.rebased_at)
+        observed = datetime.fromisoformat(hold.observed_at)
+        buys: dict[str, float] = {}
+        earlier_movement = later_movement = 0.0
+        covered: dict[str, float] = {}
+        for fill in sorted(fills, key=lambda row: (row.quantity, row.filled_at)):
+            if fill.symbol != hold.symbol or not since <= fill.filled_at <= observed:
+                continue
+            order_id = self._canonical_execution_id(fill)
+            known = hold.known_quantities.get(order_id, 0.0)
+            receipt = self._absorbed_fills.get(order_id)
+            if receipt is not None and (
+                receipt.symbol not in (None, fill.symbol) or receipt.side not in (None, fill.side)
+            ):
+                return False
+            if known is None or fill.execution_quantity is None:
+                continue
+            previous = covered.get(order_id, known)
+            change = fill.quantity - previous
+            if change <= _POSITION_EPSILON:
+                continue
+            if abs(change - fill.execution_quantity) > _POSITION_EPSILON:
+                return False
+            if (
+                receipt is None
+                or not receipt.quantity_known
+                or receipt.quantity + _POSITION_EPSILON < fill.quantity
+                or receipt.symbol != fill.symbol
+                or receipt.side != fill.side
+            ):
+                return False
+            if abs(receipt.quantity - fill.quantity) <= _POSITION_EPSILON and (
+                receipt.filled_at != fill.filled_at or receipt.price != fill.price
+            ):
+                return False
+            covered[order_id] = fill.quantity
+            signed = change if fill.side == "buy" else -change
+            if fill.filled_at > rebased:
+                later_movement += signed
+            else:
+                earlier_movement += signed
+            if fill.side == "buy" and order_id in hold.acknowledged_buys:
+                buys[order_id] = buys.get(order_id, 0.0) + change
+        return (
+            abs(earlier_movement) <= _POSITION_EPSILON
+            and abs(later_movement - hold.difference) <= _POSITION_EPSILON
+            and all(
+                buys.get(order_id, 0.0) + _POSITION_EPSILON >= remaining
+                for order_id, (_, remaining) in hold.acknowledged_buys.items()
+            )
+        )
+
+    async def _verify_execution_holds(self) -> None:
+        holds = self.kill_switch.execution_holds
+        if not holds or self._fill_delivery_failed:
+            return
+        revision = self.kill_switch.execution_evidence_revision
+        try:
+            since = min(datetime.fromisoformat(hold.since) for hold in holds)
+            reader = getattr(self.broker, "execution_reconciliation_fills", None)
+            if not callable(reader):
+                raise RuntimeError("Cannot verify IBKR execution reconciliation history")
+            fills: list[BrokerFill] = await reader(
+                since - timedelta(seconds=1), [hold.symbol for hold in holds]
+            )
+            valid = self._valid_fill_rows(fills)
+            if len(valid) != len(fills) or not all(
+                self._execution_hold_has_receipts(hold, valid) for hold in holds
+            ):
+                return
+            positions = {
+                pos.symbol: pos.quantity for pos in await self._positions_for_fill_rebase()
+            }
+        except Exception:
+            logger.exception("Could not verify IBKR execution reconciliation hold")
+            return
+        for symbol in self._filled_quantities.keys() | positions.keys():
+            actual = positions.get(symbol, 0.0)
+            if abs(self._filled_quantities.get(symbol, 0.0) - actual) <= _POSITION_EPSILON:
+                continue
+            if not self.anomalies.explains(symbol, actual) or any(
+                hold.symbol == symbol for hold in holds
+            ):
+                return
+        self.kill_switch.verify_execution_reconciliation(revision)
+
     async def check_reconciliation(self) -> bool:
+        """Serialize comparisons so each reset decision uses one completed check."""
+        async with self._reconciliation_lock:
+            self.kill_switch.invalidate_execution_reconciliation()
+            return await self._check_reconciliation()
+
+    async def _check_reconciliation(self) -> bool:
         """Compares OMS-tracked filled quantities against broker-reported
         positions; a mismatch trips the kill-switch (spec §I). Returns True
         if a mismatch was found.
@@ -3377,7 +3833,12 @@ class OMS:
                     for sym, (tracked, actual) in sorted(unexplained.items())
                 ),
             )
+            for symbol, (tracked, actual) in sorted(unexplained.items()):
+                self._hold_ambiguous_rebase(symbol, actual - tracked)
             self.kill_switch.check_reconciliation()
+        else:
+            async with self._fill_scan_lock:
+                await self._verify_execution_holds()
         return bool(unexplained)
 
     async def check_resting_orders(self) -> list[SymbolOrderDivergence]:

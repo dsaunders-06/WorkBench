@@ -225,6 +225,7 @@ class CancelNotResolvedError(Exception):
 
 class IBAdapter:
     name = "ib-adapter"
+    requires_execution_history = True
 
     # IBKR's position `avgCost` INCLUDES the commission (M175): avgCost x qty =
     # fill x qty + commission. Measured 11 September on 17 orders. M65 reads
@@ -275,6 +276,7 @@ class IBAdapter:
         self.max_connect_attempts = max_connect_attempts
 
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._execution_position_request: asyncio.Future[list[IBPosition]] | None = None
         self._orders: dict[str, Order] = {}
         # symbol -> contract carrying IBKR's conId. See `_qualified_contract`.
         self._qualified_contracts: dict[str, object] = {}
@@ -489,6 +491,7 @@ class IBAdapter:
             except ValueError:
                 self.ib_client.disconnect()
                 raise
+            self._reset_execution_position_request()
             # ⚠️ ASK FOR THE FREE DELAYED TIER, OR IBKR ANSWERS NOTHING.
             #
             # `reqMarketDataType` defaults to 1 (real-time) on every new API
@@ -582,6 +585,16 @@ class IBAdapter:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
         self.ib_client.disconnect()
+        self._reset_execution_position_request()
+
+    def _reset_execution_position_request(self) -> None:
+        pending = self._execution_position_request
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
+            elif not pending.cancelled():
+                pending.exception()
+        self._execution_position_request = None
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -617,6 +630,7 @@ class IBAdapter:
                     self._require_managed_account()
                 except ValueError:
                     self.ib_client.disconnect()
+                    self._reset_execution_position_request()
                     logger.critical("IBKR reconnect exposed a different managed account set")
                     await self.bus.publish(
                         KillSwitchEvent(
@@ -625,6 +639,7 @@ class IBAdapter:
                         )
                     )
                     return
+                self._reset_execution_position_request()
                 logger.info("IBKR reconnected after %d attempt(s)", attempt + 1)
                 return
 
@@ -913,7 +928,7 @@ class IBAdapter:
         return result
 
     async def recent_fills(
-        self, since: datetime, symbols: list[str] | None = None
+        self, since: datetime, symbols: list[str] | None = None, *, require_valid: bool = False
     ) -> list[BrokerFill]:
         """Executions IBKR performed that this app did not transmit (M34/M48).
 
@@ -954,6 +969,8 @@ class IBAdapter:
 
         request = getattr(self.ib_client, "reqExecutionsAsync", None)
         if not callable(request):
+            if require_valid:
+                raise RuntimeError("IBKR execution requests are unavailable")
             return []
         # IB.fills() is a session-scoped local cache of streamed callbacks.
         # It is NEVER the authoritative fill list or timestamp; it exists here
@@ -977,8 +994,14 @@ class IBAdapter:
         fills: list[BrokerFill] = []
         for execution in executions:
             raw_execution = getattr(execution, "execution", None)
+            if wanted is not None and (
+                from_ibkr(execution.contract.symbol, self.settings.market) not in wanted
+            ):
+                continue
             execution_account = str(getattr(raw_execution, "acctNumber", "") or "")
             if self.settings.ibkr_account_id and execution_account != self.settings.ibkr_account_id:
+                if require_valid and not execution_account:
+                    raise ValueError("IBKR execution has no account for a held symbol")
                 logger.warning(
                     "Ignoring IBKR execution for another or unidentified account: execId=%s "
                     "account=%s",
@@ -1023,6 +1046,8 @@ class IBAdapter:
                         broker_order_id=int(getattr(raw_execution, "orderId", 0) or 0),
                     )
                     if not matched:
+                        if require_valid:
+                            raise ValueError(f"IBKR execution {exec_id} has conflicting identity")
                         logger.error(
                             "Ignoring IBKR execution whose orderRef matches a pending leg but "
                             "account, conId, clientId or permId does not: execId=%s orderRef=%s",
@@ -1032,12 +1057,12 @@ class IBAdapter:
                         continue
             fill = from_ib_fill(execution, self.settings.market)
             if fill is None:
+                if require_valid:
+                    raise ValueError(f"IBKR execution {exec_id} is invalid for reconciliation")
                 continue
             if app_id is not None:
                 fill = replace(fill, app_order_id=app_id)
             if fill.filled_at <= since:
-                continue
-            if wanted is not None and fill.symbol not in wanted:
                 continue
             # The app reference survives a late permId without relying on a
             # client/session-scoped order number that may be reused.
@@ -1050,6 +1075,12 @@ class IBAdapter:
                 )
             fills.append(fill)
         return fills
+
+    async def execution_reconciliation_fills(
+        self, since: datetime, symbols: list[str]
+    ) -> list[BrokerFill]:
+        """Read requested history for a halt without dropping invalid rows in scope."""
+        return await self.recent_fills(since, symbols, require_valid=True)
 
     async def open_orders(self) -> list[RestingOrder]:
         """Every order working at the broker, unfiltered (M141, item 23).
@@ -2208,9 +2239,30 @@ class IBAdapter:
         the portfolio is used ONLY to enrich the price. A portfolio item that
         disagreed about size must not silently redefine the book.
         """
+        return await self._position_rows(self.ib_client.positions())
+
+    async def execution_positions(self) -> list[Position]:
+        """Request a completed position snapshot before rebasing executions."""
+        request = getattr(self.ib_client, "reqPositionsAsync", None)
+        if not callable(request):
+            raise RuntimeError("IBKR position snapshots are unavailable")
+        # ib_async keys this stream by a single shared request name. In
+        # particular, never let a late positionEnd complete a replacement.
+        pending = self._execution_position_request
+        if pending is not None and not pending.done():
+            raise RuntimeError("An earlier IBKR position snapshot is still pending")
+        if pending is not None and not pending.cancelled():
+            pending.exception()
+        self._execution_position_request = asyncio.ensure_future(request())
+        rows = await self._call(
+            asyncio.shield(self._execution_position_request), "execution positions"
+        )
+        return await self._position_rows(rows)
+
+    async def _position_rows(self, positions: list[IBPosition]) -> list[Position]:
         marks = self._portfolio_marks()
         unique: dict[tuple[str, int, str], IBPosition] = {}
-        for pos in self.ib_client.positions():
+        for pos in positions:
             key = self._position_key(pos)
             prior = unique.get(key)
             if prior is not None:

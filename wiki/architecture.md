@@ -8,6 +8,70 @@
 - *Data Source:* [TBD - update when chosen]
 - *Broker API:* [TBD - update when chosen]
 
+### IBKR execution evidence
+
+The OMS retains the IBKR acknowledgement and order identity, then accounts
+the execution using the UTC timestamp from `reqExecutions`. Streamed fill
+times serve as diagnostics because the paper probes observed a difference of
+11 hours between the two paths.
+
+An IBKR execution scan retains its stored replay boundary because a newer
+execution does not establish that earlier reports were delivered. The OMS
+retains cumulative receipts for that window, rechecks available executions
+on retry and accepts valid rows alongside rejected data. The boundary and
+receipts survive restart. Historical execution scopes require separate
+review before changing the boundary.
+
+At startup the OMS separates cumulative fills across the position read. The
+shares on each execution show how much of the cumulative total must precede
+it. A row whose earlier shares are missing waits for those reports. If a
+fill overlaps adoption, the OMS compares the current broker holding with the
+quantities implied by each possible prefix of the overlapping executions. A
+unique match allows it to refresh only that holding and its position-read
+window. A later report already reflected in that newer holding is written
+to the ledger without increasing tracked shares again. An unresolved
+difference halts order flow.
+
+An order-status acknowledgement identifies the order and reported quantity.
+Every IBKR execution timestamp and fill receipt comes from `reqExecutions`.
+Unexplained position differences or acknowledgements above the approved size
+trip the kill switch.
+
+When an IBKR execution is late enough to overlap or precede the position
+baseline, the OMS corroborates the holding with a completed position request.
+Startup replay also obtains this evidence before writing a fill receipt.
+A temporary failure leaves the fill eligible for replay. A retry waits for
+the earlier position request to finish before issuing another on that session.
+
+The OMS combines pending deliveries with newly requested executions in
+time order. It keeps buy increments separate when a pending sell needs an
+earlier lot. Before combining cumulative rows, it verifies that the
+execution's shares follow the previous total and that the total traded value
+increases. Therefore a missing prefix waits and a malformed row or
+impossible increment leaves unrelated valid orders available for accounting.
+
+An acknowledged buy and an omitted sell can leave the same net holding after
+a position refresh. If a later difference matches the unreceipted buy, the OMS
+latches a halt against the symbol and order. Acknowledgement quantity serves
+only to identify the case. An existing exit handoff can still restore its
+captured protective stop.
+
+To enable an operator reset, requested executions must corroborate durable
+fill receipts for the acknowledged buy and account for the net change on
+each side of the refresh. An earlier buy may require the missing offsetting
+sell and the later movement. A buy reported after the refresh can account for
+that movement directly. A completed position request must then agree with
+the OMS. Restart or a subsequent fill scan invalidates the verification and
+requires fresh evidence.
+
+When `reqExecutions` can no longer return the disputed history or the stored
+hold cannot be decoded, DS can approve an offline override from independent
+evidence. The operator cites the evidence, supplies its SHA-256 and the
+SHA-256 of the reviewed hold state, and records how all affected fills and
+positions reconcile. The override journal is durable before the hold is
+removed. Order flow stays halted until a separate operator reset. Restart
+requires the journal record to corroborate a stored override.
+
 ## 3. Risk & Execution Guardrails
 - No look-ahead bias in signal or indicator calculations.
 - Explicit handling for missing bars (`NaN`), zero-volume bars, and market gaps.

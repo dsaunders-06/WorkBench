@@ -689,7 +689,11 @@ class RiskConsoleScreen(QWidget):
         if self.runtime.kill_switch.tripped:
             # No confirmation: de-risking stays one click, deliberately.
             try:
-                self.runtime.kill_switch.reset(operator)
+                if not self.runtime.kill_switch.reset(operator):
+                    QMessageBox.warning(
+                        self, "Kill-switch reset blocked", self.runtime.kill_switch.reason or ""
+                    )
+                    return
             except OSError as exc:
                 QMessageBox.critical(
                     self,

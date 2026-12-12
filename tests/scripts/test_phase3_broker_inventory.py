@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
+from ib_async import CommissionReport, Contract, Execution, Fill
+
+from qat.config import Settings
+from qat.data.broker.ib_adapter import IBAdapter
+from qat.domain.bus import EventBus
+from qat.domain.events import OrderFilledEvent
+from qat.domain.oms.oms import OMS
+from qat.domain.performance.trades import TradeLedger
+from qat.domain.risk_engine.engine import RiskEngine
+from qat.domain.risk_engine.kill_switch import KillSwitch
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "phase3_broker_inventory.py"
 
@@ -165,3 +177,151 @@ async def test_wrong_account_stops_before_inventory_requests():
     with pytest.raises(ValueError, match="exact DU"):
         await module._capture(ib, {})
     assert not any(call == "all_open" for call in ib.calls)
+
+
+@pytest.mark.asyncio
+async def test_requested_execution_time_survives_receipt_replay_and_export(tmp_path, monkeypatch):
+    inventory = _module()
+    account = inventory.EXPECTED_ACCOUNT
+    sydney = ZoneInfo("Australia/Sydney")
+    # Same execution, but the streamed stamp puts it on the previous Sydney day
+    # and before the entry lot. The requested response arrives with a +11 offset.
+    requested = datetime(2026, 10, 27, 0, 30, tzinfo=sydney)
+    streamed = datetime(2026, 10, 26, 2, 30, tzinfo=UTC)
+    requested_utc = "2026-10-26T13:30:00+00:00"
+    opened = datetime(2026, 10, 26, 4, 0, tzinfo=UTC)
+    initial_watermark = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
+    scan_started = datetime(2026, 10, 26, 13, 31, tzinfo=UTC)
+    assert requested - streamed == timedelta(hours=11)
+    assert streamed.astimezone(sydney).date().isoformat() == "2026-10-26"
+
+    def sell_at(stamp: datetime) -> Fill:
+        return Fill(
+            Contract(conId=11470910, symbol="BOQ", secType="STK", exchange="ASX", currency="AUD"),
+            Execution(
+                execId="paired-sell",
+                orderId=42,
+                permId=7001,
+                acctNumber=account,
+                time=stamp,
+                side="SLD",
+                shares=10,
+                cumQty=10,
+                price=6.50,
+                avgPrice=6.50,
+            ),
+            CommissionReport(),
+            scan_started,
+        )
+
+    class PairedIB(FakeIB):
+        requested_available = True
+
+        def fills(self):
+            return [sell_at(streamed)]
+
+        async def reqExecutionsAsync(self, execution_filter):
+            self.calls.append(("executions", execution_filter.acctCode))
+            return [sell_at(requested)] if self.requested_available else []
+
+        async def reqPositionsAsync(self):
+            return self.positions()
+
+        def positions(self):
+            return []
+
+    client = PairedIB(account)
+    settings = Settings(
+        _env_file=None,
+        data_dir=str(tmp_path),
+        market="ASX",
+        trading_mode="paper",
+        execution_mode="recommend",
+        ibkr_account_id=account,
+    )
+    now = initial_watermark
+
+    def stack():
+        bus = EventBus()
+        switch = KillSwitch()
+        oms = OMS(
+            IBAdapter(client, bus, settings=settings),
+            RiskEngine(bus, switch, settings=settings),
+            switch,
+            bus=bus,
+            settings=settings,
+            clock=lambda: now,
+        )
+        oms.watch_symbols_for_fills(["BOQ.AX"])
+        return bus, switch, oms, TradeLedger(bus, tmp_path, settings=settings)
+
+    bus, switch, oms, ledger = stack()
+    await ledger.start()
+    assert ledger.restore_open_lot("BOQ.AX", 10, 6.00, 5.75, "swing", opened)
+
+    async def interrupt_delivery(_event: OrderFilledEvent) -> None:
+        raise OSError("fixture: a second durable consumer failed after the ledger write")
+
+    bus.subscribe(OrderFilledEvent, interrupt_delivery, critical=True)
+    now = scan_started
+    assert await oms.absorb_broker_fills(record_only=True) == []
+    assert switch.tripped
+
+    journal = tmp_path / "absorbed_fills.json"
+    pending = json.loads(journal.read_text(encoding="utf-8"))
+    assert pending["watermark"] == initial_watermark.isoformat()
+    assert pending["absorbed"] == {}
+    [(fill_id, receipt)] = pending["pending_deliveries"].items()
+    assert (receipt["order_id"], receipt["quantity"], receipt["filled_at"]) == (
+        "7001",
+        10,
+        requested_utc,
+    )
+    [trade] = ledger.closed_trades()
+    assert trade.opened_at == opened
+    assert trade.closed_at.isoformat() == requested_utc
+    assert trade.closed_at.astimezone(sydney).date().isoformat() == "2026-10-27"
+    assert trade.gross_pnl == pytest.approx(5.0)
+    await ledger.stop()
+
+    # Recover the pending receipt with only the streamed cache available.
+    # Then reintroduce the requested response to exercise deduplication.
+    client.requested_available = False
+    restarted_bus, restarted_switch, restarted_oms, restarted_ledger = stack()
+    await restarted_ledger.start()
+    delivered: list[OrderFilledEvent] = []
+
+    async def record_delivery(event: OrderFilledEvent) -> None:
+        delivered.append(event)
+
+    restarted_bus.subscribe(OrderFilledEvent, record_delivery, critical=True)
+    [replayed] = await restarted_oms.absorb_broker_fills(record_only=True)
+    assert replayed.filled_at.isoformat() == requested_utc
+    [event] = delivered
+    assert event.fill_id == fill_id
+    assert event.ts.isoformat() == requested_utc
+    assert not restarted_switch.tripped
+    settled = json.loads(journal.read_text(encoding="utf-8"))
+    assert settled["pending_deliveries"] == {}
+    assert settled["watermark"] == initial_watermark.isoformat()
+    assert settled["absorbed"]["7001"]["filled_at"] == requested_utc
+
+    client.requested_available = True
+    assert await restarted_oms.absorb_broker_fills(record_only=True) == []
+    assert delivered == [event]
+    [reloaded_trade] = restarted_ledger.closed_trades()
+    assert reloaded_trade.closed_at == trade.closed_at
+    assert reloaded_trade.quantity == 10
+    assert reloaded_trade.net_pnl == pytest.approx(trade.net_pnl)
+
+    monkeypatch.setattr(inventory, "IB", lambda: client)
+    export_dir = tmp_path / "inventory"
+    assert await inventory._run(export_dir) == 0
+    [export_file] = export_dir.glob("*.json")
+    exported = json.loads(export_file.read_text(encoding="utf-8"))
+    [row] = exported["executions"]
+    assert client.calls[-2:] == [("executions", account), "disconnect"]
+    assert row["exec_id"] == "paired-sell"
+    assert row["execution_time"]["as_delivered"] == "2026-10-27T00:30:00+11:00"
+    assert row["execution_time_utc"] == requested_utc
+    assert row["normalized"]["filled_at"] == requested_utc

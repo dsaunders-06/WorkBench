@@ -48,8 +48,10 @@ whole defect turns on.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -58,11 +60,13 @@ from ib_async.order import Order as IBOrder
 from ib_async.order import OrderStatus, Trade
 
 from qat.config import Settings
-from qat.data.broker.adapter import BrokerFill
+from qat.data.broker.adapter import BrokerFill, Position
 from qat.data.broker.ib_adapter import IBAdapter
 from qat.data.broker.mock_broker import MockBroker
 from qat.domain.bus import EventBus
+from qat.domain.events import OrderFilledEvent
 from qat.domain.oms.oms import OMS
+from qat.domain.performance.trades import TradeLedger
 from qat.domain.risk_engine.engine import OrderCandidate, RiskEngine
 from qat.domain.risk_engine.kill_switch import KillSwitch
 
@@ -400,9 +404,8 @@ async def test_a_permid_learned_after_transmit_is_registered(oms_that_sent_an_or
 
 @pytest.mark.asyncio
 async def test_execution_query_resolves_late_id_before_accounting_cumulative_fill(tmp_path):
-    from qat.domain.events import BrokerOrderIdResolvedEvent, OrderFilledEvent
+    from qat.domain.events import BrokerOrderIdResolvedEvent
     from qat.domain.oms.signal_bridge import SignalToOrderBridge
-    from qat.domain.performance.trades import TradeLedger
 
     class PartialGateway(_LateAckIBGateway):
         async def _acknowledge(self, order, status):
@@ -431,8 +434,9 @@ async def test_execution_query_resolves_late_id_before_accounting_cumulative_fil
     bus.subscribe(BrokerOrderIdResolvedEvent, bridge._on_order_id_resolved)
     order = oms._new_pending_order("WOW.AX", "buy", 10.0, 100.0, "swing")
     original_id = order.order_id
-    await oms.sign_off(original_id, "operator")
-    assert oms.filled_quantities()["WOW.AX"] == 4.0
+    acknowledged = await oms.sign_off(original_id, "operator")
+    assert acknowledged.filled_quantity == 4.0
+    assert oms.filled_quantities().get("WOW.AX", 0) == 0
     fill = _execution("WOW", "BOT", 10.0, 102.0, 998877, datetime.now(UTC))
     fill.execution.orderId = client.placed[0].orderId
     fill.execution.clientId = client.placed[0].clientId
@@ -448,3 +452,210 @@ async def test_execution_query_resolves_late_id_before_accounting_cumulative_fil
     lots = ledger.open_lots("WOW.AX")
     assert {lot.order_id for lot in lots} == {original_id}
     assert sum(lot.entry_cost for lot in lots) == pytest.approx(ledger._fill_cost(10.0, 102.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_response",
+    [
+        "valid",
+        "empty",
+        "empty-at-startup",
+        "missing-time",
+        "naive-time",
+        "string-time",
+        "malformed-payload",
+        "failed-request",
+        "filled-ack",
+        "filled-ack-partial-history",
+        "filled-ack-at-restart",
+        "filled-ack-reconciliation",
+        "filled-ack-overfill",
+    ],
+)
+async def test_execution_time_after_order_acknowledgement(tmp_path, first_response, monkeypatch):
+    filled_ack = first_response.startswith("filled-ack")
+
+    class TimestampGateway(_LateAckIBGateway):
+        cached: list[Fill]
+        fail_request = False
+        malformed_payload = False
+
+        def fills(self) -> list[Fill]:
+            return self.cached
+
+        async def reqExecutionsAsync(self, execFilter=None) -> list[Fill]:
+            if self.fail_request:
+                raise TimeoutError("fixture: no execution response")
+            if self.malformed_payload:
+                return None  # type: ignore[return-value]
+            return await super().reqExecutionsAsync(execFilter)
+
+        async def _acknowledge(self, order, status):
+            await super()._acknowledge(order, status)
+            if filled_ack and not order.parentId:
+                status.status = "Filled"
+                status.filled = order.totalQuantity + (first_response == "filled-ack-overfill")
+                status.avgFillPrice = 213.70
+
+    requested = datetime(2026, 10, 27, 0, 30, tzinfo=ZoneInfo("Australia/Sydney"))
+    requested_utc = datetime(2026, 10, 26, 13, 30, tzinfo=UTC)
+    streamed = datetime(2026, 10, 26, 2, 30, tzinfo=UTC)
+    acknowledged = datetime(2026, 10, 26, 13, 31, tzinfo=UTC)
+    # Keep the cache inside the first scan window so fallback would be visible.
+    initial_watermark = datetime(2026, 10, 26, 2, 0, tzinfo=UTC)
+    now = initial_watermark
+    client = TimestampGateway(perm_id=550634674)
+    client.cached = []
+    settings = Settings(
+        _env_file=None,
+        data_dir=str(tmp_path),
+        market="ASX",
+        trading_mode="paper",
+        execution_mode="recommend",
+    )
+    delivered: list[OrderFilledEvent] = []
+
+    async def capture(event: OrderFilledEvent) -> None:
+        delivered.append(event)
+
+    async def start_stack():
+        bus = EventBus()
+        switch = KillSwitch()
+        adapter = IBAdapter(client, bus, settings=settings)
+        monkeypatch.setattr(adapter, "execution_positions", lambda: adapter.positions())
+        oms = OMS(
+            adapter,
+            RiskEngine(bus, switch, settings=settings),
+            switch,
+            bus=bus,
+            settings=settings,
+            clock=lambda: now,
+        )
+        ledger = TradeLedger(bus, tmp_path, settings=settings)
+        await ledger.start()
+        bus.subscribe(OrderFilledEvent, capture, critical=True)
+        return oms, ledger
+
+    oms, ledger = await start_stack()
+    order = await oms.submit_order(_candidate(), 100_000.0, {}, {})
+    app_order_id = order.order_id
+    now = acknowledged
+    ack = await oms.sign_off(app_order_id, "test operator")
+    assert ack.status == ("filled" if filled_ack else "transmitted")
+    assert ack.order_id == "550634674"
+    if first_response == "filled-ack-overfill":
+        assert oms.kill_switch.tripped
+        assert not delivered
+        return
+
+    def execution_at(stamp: datetime) -> Fill:
+        return _execution("WOW", "BOT", ack.quantity, 213.70, client.perm_id, stamp)
+
+    client.cached = [execution_at(streamed)]
+    valid = execution_at(requested)
+    if first_response == "failed-request":
+        client.fail_request = True
+    elif first_response == "malformed-payload":
+        client.malformed_payload = True
+    elif first_response in {"missing-time", "naive-time", "string-time"}:
+        malformed = execution_at(requested)
+        invalid_time = {
+            "missing-time": None,
+            "naive-time": requested.replace(tzinfo=None),
+            "string-time": requested.isoformat(),
+        }[first_response]
+        malformed.execution.time = invalid_time  # type: ignore[assignment]
+        client.executions = [malformed]
+    elif first_response == "valid":
+        client.executions = [valid]
+
+    journal = tmp_path / "absorbed_fills.json"
+    adopted_quantity = 0.0
+    if first_response != "valid":
+        if filled_ack:
+            # The acknowledgement has quantity and price but no execution time.
+            assert ack.filled_quantity == ack.quantity
+        if first_response == "empty-at-startup":
+            adopted_quantity = ack.quantity
+
+            async def broker_positions() -> list[Position]:
+                return [Position("WOW.AX", adopted_quantity, 213.70)]
+
+            monkeypatch.setattr(oms.broker, "positions", broker_positions)
+            assert await oms.adopt_broker_positions() == {"WOW.AX": adopted_quantity}
+            snapshot = await oms.prepare_missed_fill_replay()
+            assert snapshot is not None
+            assert await oms.absorb_broker_fills(record_only=True, replay_snapshot=snapshot) == []
+        elif first_response == "filled-ack-reconciliation":
+            broker_quantity = ack.quantity
+
+            async def broker_positions() -> list[Position]:
+                return [Position("WOW.AX", broker_quantity, 213.70)]
+
+            async def no_protection_change() -> None:
+                pass
+
+            monkeypatch.setattr(oms.broker, "positions", broker_positions)
+            monkeypatch.setattr(oms, "verify_position_stops", no_protection_change)
+            assert await oms.check_reconciliation()
+            assert oms.kill_switch.tripped
+        else:
+            assert await oms.absorb_broker_fills() == []
+        assert not delivered
+        assert not ledger.open_lots("WOW.AX")
+        assert oms.filled_quantities().get("WOW.AX", 0) == adopted_quantity
+        if journal.exists():
+            state = json.loads(journal.read_text(encoding="utf-8"))
+            assert state["absorbed"] == state["pending_deliveries"] == {}
+            assert state["watermark"] == initial_watermark.isoformat()
+        client.fail_request = False
+        client.malformed_payload = False
+        client.executions = [valid]
+
+    if first_response == "filled-ack-partial-history":
+        partial = _execution("WOW", "BOT", 2.0, 213.70, client.perm_id, requested)
+        client.executions = [partial]
+        [first] = await oms.absorb_broker_fills()
+        assert first.quantity == 2.0
+        assert ack.filled_quantity == ack.quantity
+        valid.execution.shares = ack.quantity - first.quantity
+        valid.execution.execId = "remainder"
+        client.executions = [valid]
+
+    if first_response == "filled-ack-at-restart":
+        await ledger.stop()
+        # Model a later completed scan for other activity, leaving this order's
+        # durable acknowledgement outstanding across a restart.
+        state = json.loads(journal.read_text(encoding="utf-8"))
+        state["watermark"] = acknowledged.isoformat()
+        journal.write_text(json.dumps(state), encoding="utf-8")
+        oms, ledger = await start_stack()
+        snapshot = await oms.prepare_missed_fill_replay()
+        assert snapshot is not None
+        [fill] = await oms.absorb_broker_fills(record_only=True, replay_snapshot=snapshot)
+    else:
+        [fill] = await oms.absorb_broker_fills()
+    assert fill.filled_at == requested_utc
+    lots = ledger.open_lots("WOW.AX")
+    assert {event.ts for event in delivered} == {requested_utc}
+    assert {lot.opened_at for lot in lots} == {requested_utc}
+    assert {event.order_id for event in delivered} == {app_order_id}
+    assert {lot.order_id for lot in lots} == {app_order_id}
+    assert sum(event.quantity for event in delivered) == ack.quantity
+    assert sum(lot.quantity for lot in lots) == ack.quantity
+    state = json.loads(journal.read_text(encoding="utf-8"))
+    assert state["pending_deliveries"] == {}
+    assert state["absorbed"][app_order_id]["filled_at"] == requested_utc.isoformat()
+    delivered_before_repeat = delivered.copy()
+    assert await oms.absorb_broker_fills() == []
+    assert delivered == delivered_before_repeat
+    if first_response == "empty-at-startup":
+        assert oms.filled_quantities()["WOW.AX"] == adopted_quantity
+    if first_response == "filled-ack-reconciliation":
+        assert not await oms.check_reconciliation()
+        assert oms.kill_switch.tripped
+        assert oms.kill_switch.reset("fixture operator")
+        broker_quantity += 1
+        assert await oms.check_reconciliation()
+        assert oms.kill_switch.tripped

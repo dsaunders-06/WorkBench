@@ -9,6 +9,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 
 from qat.config import Settings
+from qat.domain.risk_engine.kill_switch import ExecutionReconciliationHold
 from qat.presentation.risk_console import RiskConsoleScreen
 from qat.presentation.runtime import Runtime
 
@@ -61,6 +62,35 @@ def test_reset_refuses_an_unconfigured_operator(qtbot, monkeypatch):
 
     assert runtime.kill_switch.tripped
     assert notices and "operator" in notices[0].lower()
+
+
+def test_reset_shows_missing_execution_evidence_and_keeps_halt(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    screen, runtime = _build_screen(qtbot)
+    runtime.settings.operator_name = "Alice Example"
+    now = "2026-10-26T02:00:00+00:00"
+    runtime.kill_switch.require_execution_reconciliation(
+        ExecutionReconciliationHold(
+            symbol="BHP.AX",
+            acknowledged_buys={"buy-order": (5, 5)},
+            known_quantities={},
+            since=now,
+            rebased_at=now,
+            observed_at=now,
+            difference=5,
+        )
+    )
+    screen._refresh_kill_switch_button()
+    notices: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: notices.append(str(args[-1])))
+
+    screen._on_kill_switch_clicked()
+
+    assert runtime.kill_switch.tripped
+    assert "TRIPPED" in screen.kill_switch_button.text()
+    assert len(notices) == 1
+    assert all(text in notices[0] for text in ("BHP.AX", "buy-order", "reqExecutions"))
 
 
 def test_failed_reset_save_reports_failure_and_keeps_button_halted(qtbot, monkeypatch):

@@ -10,7 +10,7 @@ from qat.data.broker.mock_broker import MockBroker
 from qat.domain.bus import EventBus
 from qat.domain.oms.oms import OMS
 from qat.domain.risk_engine.engine import RiskEngine
-from qat.domain.risk_engine.kill_switch import KillSwitch
+from qat.domain.risk_engine.kill_switch import ExecutionReconciliationHold, KillSwitch
 
 
 class ExitBroker(MockBroker):
@@ -89,6 +89,21 @@ def make_oms(broker, tmp_path, switch=None):
         switch,
         bus=bus,
         settings=settings,
+    )
+
+
+def latch_execution_hold(oms):
+    now = oms._now().isoformat()
+    oms.kill_switch.require_execution_reconciliation(
+        ExecutionReconciliationHold(
+            symbol="AAA",
+            acknowledged_buys={"acknowledged-order": (5, 5)},
+            known_quantities={},
+            since=now,
+            rebased_at=now,
+            observed_at=now,
+            difference=5,
+        )
     )
 
 
@@ -316,7 +331,10 @@ async def test_boq_replay_matches_order_id_zero_rows_by_perm_id(
 
 
 @pytest.mark.asyncio
-async def test_halt_after_cancellation_allows_only_captured_stop_restoration(tmp_path):
+@pytest.mark.parametrize("execution_hold", [False, True], ids=["manual", "execution-evidence"])
+async def test_halt_after_cancellation_allows_only_captured_stop_restoration(
+    tmp_path, execution_hold
+):
     broker = ExitBroker()
     oms = make_oms(broker, tmp_path)
     # Trip only after the final stop cancellation, not after the target.
@@ -325,7 +343,10 @@ async def test_halt_after_cancellation_allows_only_captured_stop_restoration(tmp
     async def cancel_and_halt(order_id):
         result = await original(order_id)
         if order_id == "stop":
-            oms.kill_switch.trip("halt after final cancel")
+            if execution_hold:
+                latch_execution_hold(oms)
+            else:
+                oms.kill_switch.trip("halt after final cancel")
         return result
 
     broker.cancel_order = cancel_and_halt
@@ -337,6 +358,25 @@ async def test_halt_after_cancellation_allows_only_captured_stop_restoration(tmp
     assert broker.sent[0].is_protective_stop
     assert broker.sent[0].stop_price == 90.0
     assert broker.sent[0].quantity == 100.0
+
+
+@pytest.mark.asyncio
+async def test_execution_hold_during_account_read_blocks_entry_transmission(tmp_path, monkeypatch):
+    broker = ExitBroker()
+    oms = make_oms(broker, tmp_path)
+    original = broker.account
+
+    async def account_and_halt():
+        account = await original()
+        latch_execution_hold(oms)
+        return account
+
+    monkeypatch.setattr(broker, "account", account_and_halt)
+    order = oms._new_pending_order("BBB", "buy", 1, limit_price=10)
+    signed = await oms.sign_off(order.order_id, "operator")
+    assert signed.status == "rejected"
+    assert not broker.sent
+    assert not oms.kill_switch.reset("operator")
 
 
 @pytest.mark.asyncio

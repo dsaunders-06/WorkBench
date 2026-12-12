@@ -126,6 +126,7 @@ class BrokerFill:
     price: float
     filled_at: datetime
     app_order_id: str | None = None
+    execution_quantity: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -467,14 +467,26 @@ def from_ib_fill(fill: Fill, market: str = "ASX") -> BrokerFill | None:
         # too, but never alias a separate OCA target (UUID:target) to its stop.
         if reference in (application_uuid.hex, str(application_uuid)):
             app_order_id = reference
+
+    def execution_number(value: object) -> float:
+        try:
+            return float(str(value))
+        except (TypeError, ValueError, OverflowError):
+            # Let the OMS reject this row without discarding valid siblings.
+            return float("nan")
+
+    execution_quantity = getattr(execution, "shares", None)
     return BrokerFill(
         order_id=str(execution.permId),
         symbol=from_ibkr(fill.contract.symbol, market),
         side=side,  # type: ignore[arg-type]
-        quantity=float(execution.cumQty),
-        price=float(execution.avgPrice),
+        quantity=execution_number(execution.cumQty),
+        price=execution_number(execution.avgPrice),
         filled_at=execution_time.astimezone(UTC),
         app_order_id=app_order_id,
+        execution_quantity=(
+            execution_number(execution_quantity) if execution_quantity is not None else None
+        ),
     )
 
 
