@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Coroutine
 from typing import Any
 
@@ -363,16 +364,34 @@ class RiskConsoleScreen(QWidget):
         selected: tuple[RestingOrder, ...],
         retained: RestingOrder,
     ) -> bool:
-        def describe(order: RestingOrder) -> str:
-            price = order.stop_price if is_sell_stop(order) else order.limit_price
-            display = f"{price:g}" if price is not None else "unknown"
-            return f"Perm ID {order.perm_id} · {order.quantity:g} shares · price {display}"
+        def describe(order: RestingOrder) -> str | None:
+            if is_sell_stop(order):
+                prices = [("stop", order.stop_price)]
+                if order.order_type.upper() in {"STP LMT", "TRAIL LIMIT"}:
+                    prices.append(("limit", order.limit_price))
+            else:
+                prices = [("limit", order.limit_price)]
+            if any(value is None or not math.isfinite(value) or value <= 0 for _, value in prices):
+                return None
+            display = " · ".join(
+                f"{label} {value:g}" for label, value in prices if value is not None
+            )
+            return f"Perm ID {order.perm_id} · {order.quantity:g} shares · {display}"
 
-        listed = "\n".join(describe(order) for order in selected)
+        if not selected:
+            return False
+        lines = [describe(order) for order in (*selected, retained)]
+        if None in lines:
+            QMessageBox.warning(
+                self, "Price unavailable", "Refresh the order book before confirming."
+            )
+            return False
+        details = [line for line in lines if line is not None]
+        listed = "\n".join(details[:-1])
         answer = QMessageBox.question(
             self,
             f"Confirm {retained.symbol} cancellations",
-            f"Orders to cancel\n{listed}\n\nStop to keep\n{describe(retained)}",
+            f"Orders to cancel\n{listed}\n\nStop to keep\n{details[-1]}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )

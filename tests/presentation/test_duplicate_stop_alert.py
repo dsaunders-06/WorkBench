@@ -37,7 +37,17 @@ def test_cancel_confirmation_lists_every_order_and_defaults_to_abort(qtbot, tmp_
     runtime = Runtime.build_demo(settings=Settings(_env_file=None, data_dir=str(tmp_path)))
     screen = RiskConsoleScreen(runtime)
     qtbot.addWidget(screen)
-    keep = RestingOrder("AAA.AX", "11", "sell", "STP", 10, "Submitted", perm_id=11, stop_price=90)
+    keep = RestingOrder(
+        "AAA.AX",
+        "11",
+        "sell",
+        "STP LMT",
+        10,
+        "Submitted",
+        perm_id=11,
+        stop_price=90,
+        limit_price=89,
+    )
     cancel = (
         RestingOrder("AAA.AX", "22", "sell", "STP", 10, "Submitted", perm_id=22, stop_price=91),
         RestingOrder("AAA.AX", "33", "sell", "LMT", 8, "Submitted", perm_id=33, limit_price=110),
@@ -52,4 +62,24 @@ def test_cancel_confirmation_lists_every_order_and_defaults_to_abort(qtbot, tmp_
     assert not screen._confirm_duplicate_cancel(cancel, keep)
     assert len(calls) == 1
     assert calls[0][-1] == QMessageBox.StandardButton.Cancel
-    assert all(piece in calls[0][2] for piece in ("11", "22", "33", "90", "91", "110", "8", "10"))
+    assert all(
+        piece in calls[0][2] for piece in ("11", "22", "33", "89", "90", "91", "110", "8", "10")
+    )
+
+
+def test_cancel_confirmation_refuses_to_present_an_unknown_price(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    runtime = Runtime.build_demo(settings=Settings(_env_file=None, data_dir=str(tmp_path)))
+    screen = RiskConsoleScreen(runtime)
+    qtbot.addWidget(screen)
+    keep = RestingOrder("AAA.AX", "11", "sell", "STP", 10, "Submitted", perm_id=11, stop_price=90)
+    missing = RestingOrder("AAA.AX", "22", "sell", "LMT", 10, "Submitted", perm_id=22)
+    warnings = []
+
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: pytest.fail("Unknown price cannot be confirmed")
+    )
+    assert not screen._confirm_duplicate_cancel((missing,), keep)
+    assert len(warnings) == 1
