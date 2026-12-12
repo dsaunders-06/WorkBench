@@ -46,6 +46,12 @@ class _ExitAcknowledgingBroker(MockBroker):
         super().__init__(seed=1)
         self._assigned = 0
 
+    def open_order_session(self) -> int:
+        return 1
+
+    async def execution_positions(self) -> list[Position]:
+        return list(self._positions.values())
+
     async def place_order(self, order: Order) -> Order:
         if order.is_protective_stop:
             return await super().place_order(order)

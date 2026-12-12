@@ -354,8 +354,8 @@ def _verify_only_case(tmp_path: Path):  # type: ignore[no-untyped-def]
         def managedAccounts(self) -> list[str]:
             return [module.ACCOUNT]
 
-        async def reqPositionsAsync(self) -> None:
-            return None
+        async def reqPositionsAsync(self) -> list[object]:
+            return list(self.held)
 
         def positions(self) -> list[object]:
             return self.held

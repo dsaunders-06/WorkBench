@@ -588,7 +588,7 @@ class RehearsalBroker:
             "positions": [
                 {**row, "quantity": self._positions[f"{row['symbol']}.AX"].quantity}
                 for row in self._raw_positions
-                if f"{row['symbol']}.AX" in self._positions
+                if self._positions[f"{row['symbol']}.AX"].quantity != 0
             ],
             "orders": [
                 {**row, "status": self._orders[str(row["perm_id"])].status}
@@ -611,10 +611,7 @@ class RehearsalBroker:
         if shares <= 0 or shares > position.quantity:
             raise ValueError("invalid simulated fill")
         remaining = position.quantity - shares
-        if remaining:
-            self._positions[order.symbol] = replace(position, quantity=remaining)
-        else:
-            del self._positions[order.symbol]
+        self._positions[order.symbol] = replace(position, quantity=remaining)
         stamp = datetime.now(UTC)
         self._fills.append(
             BrokerFill(
@@ -640,6 +637,12 @@ class RehearsalBroker:
         self._pending_sell = None
 
     async def positions(self) -> list[Any]:
+        return [row for row in self._positions.values() if row.quantity != 0]
+
+    def open_order_session(self) -> int:
+        return 1
+
+    async def execution_positions(self) -> list[Any]:
         return list(self._positions.values())
 
     async def open_orders(self) -> list[Any]:
