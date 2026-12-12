@@ -1,5 +1,6 @@
 """Failure injection for the protective-stop handoff, using the real OMS."""
 
+import asyncio
 import hashlib
 import json
 from dataclasses import replace
@@ -9,6 +10,7 @@ import pytest
 
 from qat.config import Settings
 from qat.data.broker.adapter import Order, Position, RestingOrder
+from qat.data.broker.ib_adapter import IBAdapter
 from qat.data.broker.mock_broker import MockBroker
 from qat.data.broker.pending_legs import leg_order_ref
 from qat.domain.bus import EventBus
@@ -1151,3 +1153,61 @@ async def test_watchdog_review_gate_preserves_a02_captured_stop_recovery(tmp_pat
     assert (restored.quantity, restored.stop_price) == (100, 90)
     assert broker.cancelled == []
     assert restarted.kill_switch.tripped
+
+
+@pytest.mark.asyncio
+async def test_a02_recovery_does_not_use_late_open_order_completion(tmp_path, monkeypatch):
+    broker = ExitBroker()
+    broker.legs = broker.legs[:1]
+
+    class SharedOpenOrderClient:
+        def __init__(self):
+            self.requests = 0
+            self.pending = None
+            self.late_ends = True
+
+        def reqAllOpenOrdersAsync(self):
+            self.requests += 1
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            self.pending = future
+            if self.requests > 1:
+                # With no retained request, an older End can complete the current
+                # request empty instead of delivering its genuine working stop.
+                rows = [] if self.late_ends else list(broker.legs)
+                loop.call_soon(self.finish, rows)
+            return future
+
+        def finish(self, rows):
+            pending, self.pending = self.pending, None
+            if pending is not None and not pending.done():
+                pending.set_result(rows)
+
+    client = SharedOpenOrderClient()
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), ibkr_call_timeout_seconds=0.01)
+    adapter = IBAdapter(client, EventBus(), settings=settings)
+    monkeypatch.setattr(broker, "open_orders", adapter._all_open_orders)
+    oms = make_oms(broker, tmp_path)
+    latch_execution_hold(oms)
+    store = oms._exit_recovery
+    assert store is not None
+    store.put(ExitRecovery("AAA", 100, 90))
+
+    with pytest.raises(TimeoutError):
+        await adapter._all_open_orders()
+    settings.ibkr_call_timeout_seconds = 1.0
+    await oms.recover_exit_protection()
+
+    assert broker.sent == []
+    assert client.requests == 1
+    assert "AAA" in store.plans
+    assert oms.kill_switch.tripped
+
+    client.finish([])
+    client.late_ends = False
+    await oms.recover_exit_protection()
+
+    assert client.requests == 2
+    assert broker.sent == []
+    assert len(broker.legs) == 1
+    assert "AAA" not in store.plans

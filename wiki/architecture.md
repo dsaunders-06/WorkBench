@@ -77,6 +77,8 @@ requires the journal record to corroborate a stored override.
 The protective-stop watchdog is disabled in normal application wiring.
 A saved watchdog restoration plan stays held during restart recovery.
 An existing exit handoff can still restore its captured stop after a halt.
+A timed-out account-wide open-order request must drain before another is
+issued, so its late completion cannot present an empty book to recovery.
 The approved in-place GTC renewal path continues to require exact broker
 terms and human sign-off. [Watchdog design and scope](../docs/PROTECTION_WATCHDOG.md)
 

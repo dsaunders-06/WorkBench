@@ -277,6 +277,7 @@ class IBAdapter:
 
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._execution_position_request: asyncio.Future[list[IBPosition]] | None = None
+        self._open_orders_request: asyncio.Future[list[Any]] | None = None
         self._orders: dict[str, Order] = {}
         # symbol -> contract carrying IBKR's conId. See `_qualified_contract`.
         self._qualified_contracts: dict[str, object] = {}
@@ -2255,17 +2256,21 @@ class IBAdapter:
         awaited. Wrapping only the await (inside `_call`) would let both
         callers clobber the key first and serialise nothing.
 
-        The deadline stays INSIDE the lock so a stalled call is bounded by
-        `ibkr_call_timeout_seconds` and releases; a waiter behind it then makes
-        its own request. Two stalled reads therefore cost up to two timeouts in
-        series, which `poll()`'s own 120s deadline will notice and log - loud
-        and recoverable, which is the trade this whole item is about.
+        The deadline bounds each reader. If it expires, the request keeps
+        ownership of the shared open-orders response until its End arrives.
+        Otherwise that late End could falsely complete a new request as empty.
         """
         request = getattr(self.ib_client, "reqAllOpenOrdersAsync", None)
         if not callable(request):
             return None
         async with self._open_orders_gate():
-            return await self._call(request(), "reqAllOpenOrders")
+            pending = getattr(self, "_open_orders_request", None)
+            if pending is not None and not pending.done():
+                raise RuntimeError("An earlier IBKR open-order request is still pending")
+            if pending is not None and not pending.cancelled():
+                pending.exception()
+            self._open_orders_request = asyncio.ensure_future(request())
+            return await self._call(asyncio.shield(self._open_orders_request), "reqAllOpenOrders")
 
     async def positions(self) -> list[Position]:
         """Held positions, carrying the broker's mark (item 45).
