@@ -607,6 +607,7 @@ def from_ib_open_order(trade: Trade, market: str = "ASX") -> RestingOrder:
         tif=str(getattr(order, "tif", "") or ""),
         oca_type=int(getattr(order, "ocaType", 0) or 0),
         filled_quantity=float(getattr(trade.orderStatus, "filled", 0) or 0),
+        parent_order_id=int(getattr(order, "parentId", 0) or 0),
     )
 
 

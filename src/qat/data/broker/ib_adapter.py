@@ -23,14 +23,16 @@ import asyncio
 import logging
 import math
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 from zoneinfo import ZoneInfo
 
-from ib_async import ExecutionFilter, StartupFetch, StartupFetchALL
+from ib_async import IB, ExecutionFilter, StartupFetch, StartupFetchALL
 from ib_async import Position as IBPosition
 
 from qat.config import Settings
@@ -46,6 +48,7 @@ from qat.data.broker.adapter import (
     RestingStopOrder,
     SelectedStopRefused,
     balances_from_summary,
+    is_protective_leg,
 )
 from qat.data.broker.foreign_orders import ForeignOrderQuarantine
 from qat.data.broker.gtc_expiry import GtcExpiryStore, GtcRenewalJournal, GtcRenewalPlan
@@ -70,6 +73,7 @@ from qat.data.broker.ticks import round_to_tick
 from qat.data.symbols import from_ibkr
 from qat.domain.bus import EventBus
 from qat.domain.events import BrokerOrderIdResolvedEvent, KillSwitchEvent, OrderRejectedEvent
+from qat.domain.oms.duplicate_stop_resolution import is_sell_stop, validate_cancel_effects
 from qat.domain.oms.resting_orders import TERMINAL_STATUSES, WORKING_STATUSES
 
 logger = logging.getLogger(__name__)
@@ -279,6 +283,10 @@ class IBAdapter:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._execution_position_request: asyncio.Future[list[IBPosition]] | None = None
         self._open_orders_request: asyncio.Future[list[Any]] | None = None
+        self._completed_orders_request: asyncio.Future[list[Any]] | None = None
+        self._protective_scoped_owner_check = False
+        if isinstance(ib_client, IB):
+            self._track_wire_orders(ib_client)
         self._open_orders_sync_blocked = False
         self._open_order_session_id = 0
         self._orders: dict[str, Order] = {}
@@ -617,7 +625,13 @@ class IBAdapter:
         self._discard_snapshot_requests()
 
     def _discard_snapshot_requests(self) -> None:
-        for pending in (self._execution_position_request, self._open_orders_request):
+        if (terms := getattr(self, "_wire_order_terms", None)) is not None:
+            terms.clear()
+        for pending in (
+            self._execution_position_request,
+            self._open_orders_request,
+            getattr(self, "_completed_orders_request", None),
+        ):
             if pending is not None:
                 if not pending.done():
                     pending.cancel()
@@ -625,6 +639,7 @@ class IBAdapter:
                     pending.exception()
         self._execution_position_request = None
         self._open_orders_request = None
+        self._completed_orders_request = None
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -1140,7 +1155,42 @@ class IBAdapter:
         trades = await self._all_open_orders()
         if trades is None:
             raise RuntimeError("IBKR could not verify the open-order book")
-        return [from_ib_open_order(trade, self.settings.market) for trade in trades]
+        return [self._order_row(trade) for trade in trades]
+
+    def _track_wire_orders(self, client: IB) -> None:
+        """Keep account and linkage fields that ib_async omits when merging callbacks."""
+        wrapper = client.wrapper
+        original = wrapper.openOrder
+        terms: dict[tuple[int, int, int], tuple[Any, Any, str]] = {}
+        self._wire_order_terms = terms
+
+        def observe(order_id: int, contract: Any, order: Any, state: Any) -> None:
+            if not order.whatIf:
+                key = (order.clientId, order.orderId, order.permId)
+                terms[key] = (copy(order), copy(contract), state.status)
+            original(order_id, contract, order, state)
+
+        setattr(wrapper, "openOrder", observe)  # noqa: B010 - Replace the instance callback.
+
+    def _order_row(self, trade: Any) -> RestingOrder:
+        terms = getattr(self, "_wire_order_terms", None)
+        if terms is None:
+            return from_ib_open_order(trade, self.settings.market)
+        cached = trade.order
+        raw = terms.get((cached.clientId, cached.orderId, cached.permId))
+        if raw is None:
+            raise SelectedStopRefused(
+                "A live order lacks fresh broker identity and linkage evidence."
+            )
+        order, contract, raw_status = raw
+        status = trade.orderStatus
+        # A newer PendingCancel/terminal update or a non-working raw state
+        # must not be promoted to stable protection by either source.
+        working = {"Submitted", "PreSubmitted"}
+        if status.status in working and raw_status not in working:
+            status = replace(status, status=raw_status)
+        row = replace(trade, order=order, contract=contract, orderStatus=status)
+        return from_ib_open_order(row, self.settings.market)
 
     def _owns_open_order(self, trade: object) -> bool:
         """A visible order is ours only with a matching durable leg identity."""
@@ -1252,7 +1302,18 @@ class IBAdapter:
         request = getattr(self.ib_client, "reqCompletedOrdersAsync", None)
         if not callable(request):
             raise RuntimeError("IBKR cannot verify completed orders")
-        trades = await self._call(request(False), "reqCompletedOrders")
+        self._require_open_order_sync()
+        session = self.open_order_session()
+        pending = getattr(self, "_completed_orders_request", None)
+        if pending is not None and not pending.done():
+            raise RuntimeError("An earlier IBKR completed-order request is still pending")
+        if pending is not None and not pending.cancelled():
+            pending.exception()
+        self._completed_orders_request = asyncio.ensure_future(request(False))
+        trades = await self._call(
+            asyncio.shield(self._completed_orders_request), "reqCompletedOrders"
+        )
+        self._require_open_order_sync(session=session)
         account = str(self.settings.ibkr_account_id or "")
         return [
             from_ib_open_order(trade, self.settings.market)
@@ -1778,81 +1839,192 @@ class IBAdapter:
                 return leg
         return None
 
+    @asynccontextmanager
+    async def protective_cancel_session(
+        self,
+        selected: tuple[RestingOrder, ...],
+    ) -> AsyncIterator[IBAdapter]:
+        """Use the owning client on this Gateway, without binding unrelated orders."""
+        owners = {order.owner_client_id for order in selected}
+        if (
+            self.read_only
+            or not selected
+            or len(owners) != 1
+            or any(order.account != self.settings.ibkr_account_id for order in selected)
+        ):
+            raise SelectedStopRefused(
+                "The selected orders need one writable owning client and account."
+            )
+        owner = next(iter(owners))
+        if owner is None or owner < 0 or any(not order.broker_order_id for order in selected):
+            raise SelectedStopRefused(
+                "No individual cancellation is available here. An unbound manual order "
+                "requires client-0 binding, which can change other orders."
+            )
+        if owner == self.settings.ibkr_client_id:
+            yield self
+            return
+        async with self._open_protective_owner(owner, self.settings.ibkr_account_id) as route:
+            yield route
+
+    @asynccontextmanager
+    async def _open_protective_owner(
+        self, client_id: int, account: str
+    ) -> AsyncIterator[IBAdapter]:
+        if not account or not self.ib_client.isConnected():
+            raise SelectedStopRefused(
+                "The original Gateway session or configured account is unavailable."
+            )
+        self._require_open_order_sync()
+        client = IB()
+        try:
+            # IB.connectAsync with ID 0 autobinds manual orders. Connect at the
+            # transport layer, then use only account-wide reads and exact cancellations.
+            client.wrapper.clientId = client_id
+            try:
+                connect = cast(
+                    Callable[[str, int, int, int], Awaitable[None]], client.client.connectAsync
+                )
+                await connect(self.settings.ibkr_host, self.settings.ibkr_port, client_id, 4)
+                if client.managedAccounts() != [account]:
+                    raise ValueError("the owner session did not expose the same single account")
+            except Exception as exc:
+                raise SelectedStopRefused(
+                    f"Owner client {client_id} is unavailable for individual cancellation: {exc}"
+                ) from exc
+            settings = self.settings.model_copy(update={"ibkr_client_id": client_id})
+            route = IBAdapter(
+                cast(IBClientProtocol, client),
+                self.bus,
+                settings=settings,
+                live_trading_confirmed=self.settings.is_live,
+            )
+            route._protective_scoped_owner_check = client_id != 0
+            yield route
+        finally:
+            client.disconnect()
+
     async def cancel_selected_stop(
         self, selected: RestingOrder, retained: RestingOrder, session: int
     ) -> None:
-        """Send one raw cancellation with no group expansion or automatic retry."""
+        await self.cancel_selected_orders((selected,), retained, session)
+
+    async def cancel_selected_orders(
+        self,
+        selected: tuple[RestingOrder, ...],
+        retained: RestingOrder,
+        session: int,
+    ) -> None:
+        """Send each listed cancellation once and never use broker group expansion."""
         if self.read_only or not self.ib_client.isConnected():
             raise SelectedStopRefused("The broker connection cannot cancel orders.")
         try:
             self._require_open_order_sync(session=session)
         except ConnectionError as exc:
             raise SelectedStopRefused(str(exc)) from exc
+        selected_ids = {order.perm_id for order in selected}
         if (
-            not selected.perm_id
-            or not selected.broker_order_id
-            or selected.perm_id == retained.perm_id
-            or selected.account != self.settings.ibkr_account_id
-            or selected.owner_client_id != self.settings.ibkr_client_id
+            not selected
+            or len(selected_ids) != len(selected)
+            or 0 in selected_ids
+            or retained.perm_id in selected_ids
+            or not retained.perm_id
+            or not is_sell_stop(retained)
+            or retained.account != self.settings.ibkr_account_id
+            or not retained.con_id
+            or not math.isfinite(retained.quantity)
+            or retained.quantity <= 0
+            or retained.stop_price is None
+            or not math.isfinite(retained.stop_price)
+            or retained.stop_price <= 0
+            or any(
+                not is_protective_leg(order)
+                or not order.broker_order_id
+                or order.account != retained.account
+                or order.symbol != retained.symbol
+                or order.con_id != retained.con_id
+                or order.owner_client_id != self.settings.ibkr_client_id
+                for order in selected
+            )
         ):
-            raise SelectedStopRefused("The selected stop lacks a cancellable broker identity.")
+            raise SelectedStopRefused(
+                "The selected or retained orders lack a safe broker identity."
+            )
+
+        if getattr(self, "_protective_scoped_owner_check", False):
+            own = getattr(self.ib_client, "reqOpenOrdersAsync", None)
+            if not callable(own):
+                raise SelectedStopRefused("The Gateway cannot prove original client ownership.")
+            async with self._open_orders_gate():
+                scoped = await self._call(own(), "owner client open orders")
+            own_orders = [self._order_row(trade) for trade in scoped]
+            if any(own_orders.count(order) != 1 for order in selected):
+                raise SelectedStopRefused(
+                    "The owner connection did not confirm all selected orders."
+                )
+            await self.open_orders()
+            holdings = [
+                pos for pos in await self.execution_positions() if pos.symbol == retained.symbol
+            ]
+            if (
+                len(holdings) != 1
+                or not holdings[0].qat_holding
+                or holdings[0].account != retained.account
+                or holdings[0].con_id != retained.con_id
+                or not math.isclose(
+                    holdings[0].quantity, retained.quantity, rel_tol=0, abs_tol=1e-6
+                )
+            ):
+                raise SelectedStopRefused(
+                    "The owner connection could not recheck the holding at send."
+                )
+
         read_trades = getattr(self.ib_client, "openTrades", None)
         if not callable(read_trades):
-            raise SelectedStopRefused("The broker cannot recheck the stop identities at send.")
-        live = list(read_trades())
-        selected_matches = [trade for trade in live if trade.order.permId == selected.perm_id]
-        retained_matches = [trade for trade in live if trade.order.permId == retained.perm_id]
-        if len(selected_matches) != 1 or len(retained_matches) != 1:
-            raise SelectedStopRefused(
-                "The selected or retained stop is no longer uniquely working."
-            )
-        chosen = selected_matches[0]
-        kept = retained_matches[0]
-        if (
-            from_ib_open_order(chosen, self.settings.market) != selected
-            or from_ib_open_order(kept, self.settings.market) != retained
-        ):
-            raise SelectedStopRefused("The selected or retained stop changed before cancellation.")
-        if (
-            selected.status not in {"Submitted", "PreSubmitted"}
-            or retained.status not in {"Submitted", "PreSubmitted"}
-            or selected.filled_quantity != 0
-            or retained.filled_quantity != 0
-        ):
-            raise SelectedStopRefused("A partially filled or non-working stop cannot be used.")
-
-        leg = chosen.order
-        if (
-            getattr(leg, "parentId", 0)
-            or selected.parent_perm_id
-            or selected.oca_group
-            or any(
-                getattr(trade.order, "parentId", 0) == selected.broker_order_id
-                and trade.order.clientId == leg.clientId
-                or getattr(trade.order, "parentPermId", 0) == selected.perm_id
-                for trade in live
-                if trade is not chosen
-            )
-        ):
-            raise SelectedStopRefused(
-                "The selected stop has linked legs. A single cancel is unsafe."
-            )
-        kept_parent_id = int(getattr(kept.order, "parentId", 0) or 0)
-        if any(
-            (
-                (
-                    kept_parent_id
-                    and trade.order.orderId == kept_parent_id
-                    and trade.order.clientId == kept.order.clientId
+            raise SelectedStopRefused("The broker cannot recheck the live stop identities at send.")
+        raw = list(read_trades())
+        live = [self._order_row(trade) for trade in raw]
+        targets = []
+        for expected in (*selected, retained):
+            matches = [
+                (order, trade)
+                for order, trade in zip(live, raw, strict=True)
+                if order.perm_id == expected.perm_id
+            ]
+            if len(matches) != 1 or matches[0][0] != expected:
+                raise SelectedStopRefused(
+                    "A selected order or the retained stop changed before cancellation."
                 )
-                or (retained.parent_perm_id and trade.order.permId == retained.parent_perm_id)
-            )
-            and trade.orderStatus.status not in TERMINAL_STATUSES
-            for trade in live
-            if trade is not kept
-        ):
-            raise SelectedStopRefused("The retained stop still depends on a working parent order.")
-        self.ib_client.cancelOrder(leg)
+            if (
+                expected.status not in {"Submitted", "PreSubmitted"}
+                or expected.filled_quantity != 0
+                or expected.quantity <= 0
+                or not math.isfinite(expected.quantity)
+                or (
+                    expected.total_quantity > 0
+                    and not math.isclose(
+                        expected.quantity, expected.total_quantity, rel_tol=0, abs_tol=1e-6
+                    )
+                )
+            ):
+                raise SelectedStopRefused("A partially filled or non-working order cannot be used.")
+            if expected.perm_id in selected_ids:
+                targets.append(matches[0][1].order)
+        validate_cancel_effects(live, selected, retained, retained.quantity)
+        try:
+            self._require_open_order_sync(session=session)
+        except ConnectionError as exc:
+            raise SelectedStopRefused(str(exc)) from exc
+        for index, (expected, leg) in enumerate(zip(selected, targets, strict=True)):
+            self._require_open_order_sync(session=session)
+            if index:
+                latest = [self._order_row(trade) for trade in read_trades()]
+                if any(
+                    [order for order in latest if order.perm_id == item.perm_id] != [item]
+                    for item in (expected, retained)
+                ):
+                    raise RuntimeError("An order changed after an earlier cancellation was sent.")
+            self.ib_client.cancelOrder(leg)
 
     async def cancel_order(self, order_id: str) -> Order:
         """Cancel the order, and everything attached to it, VERIFIED.

@@ -11,3 +11,4 @@
 - 12 December 2026 — [A02 flatness evidence and paper Gateway timing plan](../docs/reviews/a02-paper-gateway-evidence-plan.md)
 - 13 December 2026 — [Duplicate protective-stop handling](architecture.md#duplicate-protective-stops)
 - 13 December 2026 — [Operator path for an omitted flat holding](../docs/reviews/a02-flat-position-operator-path.md)
+- 13 December 2026 — [IBKR ownership for individual protective cancellations](architecture.md#ibkr-ownership-for-individual-protective-cancellations)

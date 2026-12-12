@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import subprocess
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -15,6 +16,7 @@ from typing import Any
 from ib_async import IB, ExecutionFilter, StartupFetch, StartupFetchALL
 
 HOST, PORT, CLIENT_ID = "127.0.0.1", 4002, 99
+PAPER_TWS_PORT = 7497
 ACCOUNT = "DUQ200898"
 TIMEOUT = 4
 SYMBOL, QUANTITY = "BHP", 20
@@ -38,9 +40,12 @@ class PaperEvidenceClient(IB):
             "reqAccountUpdatesAsync",
             "reqAccountUpdatesMultiAsync",
             "reqExecutionsAsync",
+            "reqCompletedOrdersAsync",
             "reqAllOpenOrdersAsync",
         ):
             setattr(self, name, self._measured(name, getattr(self, name)))
+        self.reqOpenOrdersAsync = _deny_order
+        self.client.reqOpenOrders = _deny_order
         for name in (
             "placeOrder",
             "cancelOrder",
@@ -80,34 +85,40 @@ class PaperEvidenceClient(IB):
 
         return measure
 
-    async def connect_paper(self) -> None:
+    async def connect_paper(self, *, port: int = PORT, full_startup: bool = False) -> None:
+        if port not in {PORT, PAPER_TWS_PORT}:
+            raise ValueError("Only the approved loopback paper ports may be used.")
+        start = len(self.timings)
         await self.connectAsync(
             HOST,
-            PORT,
+            port,
             CLIENT_ID,
             timeout=TIMEOUT,
-            readonly=True,
+            readonly=not full_startup,
             account=ACCOUNT,
             raiseSyncErrors=True,
             fetchFields=StartupFetchALL & ~StartupFetch.ORDERS_OPEN,
         )
         self.require_paper()
-        if any(row["outcome"] != "completed" for row in self.timings):
+        phases = self.timings[start:]
+        if any(row["outcome"] != "completed" for row in phases):
             raise ConnectionError("A startup request did not complete successfully.")
+        if full_startup and not any(row["request"] == "reqCompletedOrdersAsync" for row in phases):
+            raise ConnectionError("The completed-order startup phase was skipped.")
 
 
 async def startup(report: dict[str, Any]) -> None:
+    client = PaperEvidenceClient()
     for phase in ("initial", "reconnect"):
-        client = PaperEvidenceClient()
+        first_request = len(client.timings)
         trial: dict[str, Any] = {
             "phase": phase,
-            "requests": client.timings,
             "started_utc": datetime.now(UTC).isoformat(),
         }
         report["trials"].append(trial)
         clock = monotonic()
         try:
-            await client.connect_paper()
+            await client.connect_paper(full_startup=True)
             trial["startup_seconds"] = monotonic() - clock
             trial["strict_connection"] = "completed"
             orders = await asyncio.wait_for(client.reqAllOpenOrdersAsync(), TIMEOUT)
@@ -117,6 +128,7 @@ async def startup(report: dict[str, Any]) -> None:
             trial.setdefault("strict_connection", "failed")
             trial["error"] = f"{type(exc).__name__}: {exc}"
         finally:
+            trial["requests"] = client.timings[first_request:]
             client.disconnect()
 
 
@@ -199,7 +211,7 @@ async def explicit_zero(report: dict[str, Any]) -> None:
     client = PaperEvidenceClient()
     report["requests"] = client.timings
     try:
-        await client.connect_paper()
+        await client.connect_paper(port=PAPER_TWS_PORT)
         contracts = await asyncio.wait_for(
             client.qualifyContractsAsync(Stock(SYMBOL, "SMART", "AUD", primaryExchange="ASX")),
             TIMEOUT,
@@ -231,7 +243,14 @@ async def explicit_zero(report: dict[str, Any]) -> None:
                 seen = validate_executions(snapshot, seen, {"BOT", "BUY"})
                 print("Holding captured. DS may now place the approved BHP SELL.")
             else:
-                validate_executions(snapshot, seen, {"SLD", "SELL"})
+                sale_ids = validate_executions(snapshot, seen, {"SLD", "SELL"}) - seen
+        client.disconnect()
+        await client.connect_paper(port=PAPER_TWS_PORT)
+        fresh = await capture(client, con_id)
+        report["stages"]["flat_after_reconnect"] = fresh
+        fresh["position_outcome"] = position_outcome(fresh, 0)
+        if not sale_ids.issubset({row["execution_id"] for row in fresh["executions"]}):
+            raise ValueError("The reconnect capture did not confirm the sale executions.")
     finally:
         client.disconnect()
 
@@ -240,6 +259,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("request", choices=APPROVALS)
     parser.add_argument("--approval", required=True)
+    parser.add_argument("--approved-commit", required=True)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.approval != APPROVALS[args.request]:
@@ -252,15 +272,26 @@ def main() -> int:
         text=True,
         timeout=10,
     ).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", args.approved_commit) or commit != args.approved_commit:
+        parser.error("HEAD does not match the full commit named in the approval.")
+    dirty = subprocess.check_output(
+        ["git", "-C", str(ROOT), "status", "--porcelain=v1", "--untracked-files=all"],
+        text=True,
+        timeout=10,
+    )
+    if dirty:
+        parser.error("The evidence checkout is dirty.")
     report = {
         "commit": commit,
+        "approved_commit": args.approved_commit,
         "approval": args.approval,
         "ib_async": version("ib_async"),
         "host": HOST,
-        "port": PORT,
+        "port": PORT if args.request == "startup" else PAPER_TWS_PORT,
         "client_id": CLIENT_ID,
         "account": ACCOUNT,
-        "read_only": True,
+        "order_writes_blocked": True,
+        "ib_async_readonly_flag": args.request != "startup",
         "timeout_seconds": TIMEOUT,
         "trials": [],
     }

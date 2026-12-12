@@ -32,7 +32,7 @@ from qat.domain import market_calendar as mc
 from qat.domain.display_dates import format_display_date, format_session_time
 from qat.domain.evaluation.refusals import load_risk_decisions, summarise_refusals
 from qat.domain.events import MarketDataEvent
-from qat.domain.oms.duplicate_stop_resolution import DuplicateStopAlert
+from qat.domain.oms.duplicate_stop_resolution import DuplicateStopAlert, is_sell_stop
 from qat.presentation import theme
 from qat.presentation.runtime import Runtime
 from qat.presentation.ui_level import UiLevel
@@ -322,18 +322,23 @@ class RiskConsoleScreen(QWidget):
 
     @staticmethod
     def _stop_text(order: RestingOrder, alert: DuplicateStopAlert) -> str:
-        price = f"{order.stop_price:g}" if order.stop_price is not None else "unknown"
+        raw_price = order.stop_price if is_sell_stop(order) else order.limit_price
+        price = f"{raw_price:g}" if raw_price is not None else "unknown"
         origin = "QAT" if order.perm_id in alert.qat_perm_ids else "origin unverified"
         if order.owner_client_id is not None:
             origin += f", client {order.owner_client_id}"
         if order.order_ref:
             origin += f", ref {order.order_ref}"
+        if order.oca_group:
+            origin += f", OCA {order.oca_group} (type {order.oca_type})"
+        if order.parent_perm_id or order.parent_order_id:
+            origin += f", parent {order.parent_perm_id or order.parent_order_id}"
         recommendation = (
             " (recommended to keep)" if order.perm_id == alert.recommended_perm_id else ""
         )
         return (
             f"Perm ID {order.perm_id or 'unknown'}  {order.quantity:g} shares  "
-            f"stop {price}  {origin}{recommendation}"
+            f"{order.side.upper()} {order.order_type} {price}  {origin}{recommendation}"
         )
 
     def _refresh_protective_stops(self) -> None:
@@ -343,7 +348,7 @@ class RiskConsoleScreen(QWidget):
         for alert in alerts:
             quantity = f"{alert.held_quantity:g}" if alert.held_quantity is not None else "unknown"
             lines.append(f"{alert.symbol}  QAT holding {quantity}")
-            lines.extend(self._stop_text(stop, alert) for stop in alert.stops)
+            lines.extend(self._stop_text(order, alert) for order in alert.orders)
             if alert.symbol in oms.duplicate_stops.notices:
                 lines.append(oms.duplicate_stops.notices[alert.symbol])
         self.duplicate_stop_banner.setText("\n".join(lines))
@@ -352,6 +357,26 @@ class RiskConsoleScreen(QWidget):
         warning = oms.duplicate_stops.journal_error or oms.resting_orders_read_error or ""
         self.open_order_read_warning.setText(warning)
         self.open_order_read_warning.setVisible(bool(warning))
+
+    def _confirm_duplicate_cancel(
+        self,
+        selected: tuple[RestingOrder, ...],
+        retained: RestingOrder,
+    ) -> bool:
+        def describe(order: RestingOrder) -> str:
+            price = order.stop_price if is_sell_stop(order) else order.limit_price
+            display = f"{price:g}" if price is not None else "unknown"
+            return f"Perm ID {order.perm_id} · {order.quantity:g} shares · price {display}"
+
+        listed = "\n".join(describe(order) for order in selected)
+        answer = QMessageBox.question(
+            self,
+            f"Confirm {retained.symbol} cancellations",
+            f"Orders to cancel\n{listed}\n\nStop to keep\n{describe(retained)}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _on_duplicate_stop_clicked(self) -> None:
         oms = self.runtime.oms
@@ -365,33 +390,43 @@ class RiskConsoleScreen(QWidget):
             QMessageBox.warning(self, "Operator name required", "Configure an operator name first.")
             return
         pending = oms.duplicate_stops.pending.get(symbol)
-        defer = "Keep both for now"
+        defer = "Leave orders in place"
         recheck = "Recheck last cancellation"
-        stop_choices = {
-            self._stop_text(stop, alert): stop.perm_id for stop in alert.stops if stop.perm_id
-        }
-        choices = [defer, recheck] if pending else [defer, *stop_choices]
+        stops = {self._stop_text(stop, alert): stop for stop in alert.stops if stop.perm_id}
+        choices = [defer, recheck] if pending else [defer, *stops]
         keep = self._choose_stop(self, f"{symbol} protective stops", "Stop to keep", choices)
         if keep is None:
             return
         if keep == defer:
-            self._schedule(self._resolve_duplicate_stop(alert, operator, None, None))
+            self._schedule(self._resolve_duplicate_stop(alert, operator, (), None))
         elif keep == recheck and pending:
             self._schedule(self._resolve_duplicate_stop(alert, operator, *pending, recheck=True))
         else:
-            cancel = self._choose_stop(
-                self,
-                f"{symbol} protective stops",
-                "Stop to cancel",
-                [choice for choice in stop_choices if choice != keep],
-            )
-            if cancel is not None:
+            retained = stops[keep]
+            remaining = {
+                self._stop_text(order, alert): order
+                for order in alert.orders
+                if order.perm_id and order.perm_id != retained.perm_id
+            }
+            selected: list[RestingOrder] = []
+            review = "Review selected cancellations"
+            while remaining:
+                options = [*remaining, review] if selected else list(remaining)
+                choice = self._choose_stop(
+                    self, f"{symbol} protective stops", "Order to cancel", options
+                )
+                if choice is None:
+                    return
+                if choice == review:
+                    break
+                selected.append(remaining.pop(choice))
+            if selected and self._confirm_duplicate_cancel(tuple(selected), retained):
                 self._schedule(
                     self._resolve_duplicate_stop(
                         alert,
                         operator,
-                        stop_choices[cancel],
-                        stop_choices[keep],
+                        tuple(order.perm_id for order in selected),
+                        retained.perm_id,
                     )
                 )
 
@@ -399,7 +434,7 @@ class RiskConsoleScreen(QWidget):
         self,
         alert: DuplicateStopAlert,
         operator: str,
-        cancel: int | None,
+        cancel: tuple[int, ...],
         keep: int | None,
         *,
         recheck: bool = False,
@@ -409,7 +444,7 @@ class RiskConsoleScreen(QWidget):
             message = await self.runtime.oms.resolve_duplicate_stop(
                 alert,
                 operator=operator,
-                cancel_perm_id=cancel,
+                cancel_perm_ids=cancel,
                 keep_perm_id=keep,
                 recheck=recheck,
             )
@@ -608,7 +643,8 @@ class RiskConsoleScreen(QWidget):
         if not operator:
             QMessageBox.warning(self, "Operator name required", "Configure an operator name first.")
             return
-        if symbol in self.runtime.oms.duplicate_stops.active:
+        duplicate = self.runtime.oms.duplicate_stops
+        if symbol in duplicate.active or symbol in duplicate.closed:
             QMessageBox.warning(
                 self, "Protective stops need review", "Resolve the protective stops first."
             )

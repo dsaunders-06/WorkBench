@@ -42,6 +42,7 @@ class Broker(MockBroker):
         self.cancelled = []
         self.events = []
         self.complete_cancel = True
+        self.incomplete = set()
         self.change_session = False
         self.stall = False
 
@@ -66,13 +67,14 @@ class Broker(MockBroker):
     def owns_resting_order(self, order):
         return order.perm_id == 11
 
-    async def cancel_selected_stop(self, selected, retained, session):
+    async def cancel_selected_orders(self, selected, retained, session):
         self.events.append("cancel")
         assert session == self.session
-        self.sent.append(selected.perm_id)
-        if self.complete_cancel:
-            self.orders.remove(selected)
-            self.cancelled.append(replace(selected, status="Cancelled"))
+        for order in selected:
+            self.sent.append(order.perm_id)
+            if self.complete_cancel and order.perm_id not in self.incomplete:
+                self.orders.remove(order)
+                self.cancelled.append(replace(order, status="Cancelled"))
 
     async def completed_orders(self):
         return list(self.cancelled)
@@ -196,7 +198,7 @@ async def test_cancel_only_selected_requires_positive_broker_confirmation(tmp_pa
     assert bool(oms.duplicate_stop_alerts()) is not verify
     assert ("confirmed" if verify else "could not confirm") in message.lower()
     intent, result = audit(tmp_path)
-    assert intent["selection"] == {"cancel_perm_id": 11, "keep_perm_id": 22}
+    assert intent["selection"] == {"cancel_perm_ids": [11], "keep_perm_id": 22}
     assert intent["before"]["holding"]["quantity"] == 10
     assert result["after"]["orders"]
     assert result["result"] == ("confirmed" if verify else "uncertain")
@@ -234,15 +236,178 @@ async def test_an_uncertain_cancel_is_rechecked_after_restart_without_another_se
 
 
 @pytest.mark.asyncio
-async def test_multiple_extra_stops_each_require_a_new_selection(tmp_path):
+async def test_multiple_extra_stops_require_one_complete_selection(tmp_path):
     oms, broker = make_oms(tmp_path)
     broker.orders.append(stop(33))
     alert = await alert_for(oms)
     await oms.resolve_duplicate_stop(alert, operator="DS", cancel_perm_id=22, keep_perm_id=11)
-    assert broker.sent == [22]
-    assert oms.kill_switch.tripped
-    alert = oms.duplicate_stop_alerts()[0]
-    assert {stop.perm_id for stop in alert.stops} == {11, 33}
-    await oms.resolve_duplicate_stop(alert, operator="DS", cancel_perm_id=33, keep_perm_id=11)
+    assert broker.sent == []
+    assert not oms.kill_switch.tripped
+    await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33), keep_perm_id=11
+    )
     assert broker.sent == [22, 33]
     assert oms.duplicate_stop_alerts() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["extra-filled", "outside-cancel", "closed"])
+async def test_completed_same_session_reads_close_stale_alert(tmp_path, event):
+    oms, broker = make_oms(tmp_path)
+    await alert_for(oms)
+    broker.orders.pop()
+    if event == "extra-filled":
+        broker.holdings[0] = replace(broker.holdings[0], quantity=6)
+        broker.orders[0] = stop(11, 6)
+    if event == "closed":
+        broker.holdings[0] = replace(broker.holdings[0], quantity=0)
+        broker.orders.clear()
+
+    await oms.check_resting_orders()
+
+    assert oms.duplicate_stop_alerts() == []
+    result = audit(tmp_path)[-1]
+    assert result["result"] == "condition-cleared"
+    assert result["after"]["session"] == broker.session
+    assert result["after"]["holding"]["quantity"] == broker.holdings[0].quantity
+    assert oms.resting_order_anomalies.get("AAA.AX")
+    await oms.check_resting_orders()
+    assert oms.resting_order_anomalies.get("AAA.AX") is None
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["changed-session", "position-timeout", "position-omitted", "pending"]
+)
+async def test_incomplete_or_uncorrelated_read_keeps_alert_and_quarantine(tmp_path, fault):
+    oms, broker = make_oms(tmp_path)
+    await alert_for(oms)
+    extra = broker.orders.pop()
+    if fault == "changed-session":
+        broker.change_session = True
+    if fault == "position-omitted":
+        broker.holdings = []
+    if fault == "pending":
+        broker.orders.append(replace(extra, status="PendingCancel"))
+    if fault == "position-timeout":
+
+        async def timeout():
+            raise TimeoutError("missing position End")
+
+        broker.execution_positions = timeout
+
+    await oms.check_resting_orders()
+
+    assert oms.duplicate_stop_alerts()
+    assert oms.resting_order_anomalies.get("AAA.AX")
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("select_target", [False, True])
+async def test_linked_target_must_be_selected_with_the_extra_stop(tmp_path, select_target):
+    oms, broker = make_oms(tmp_path)
+    broker.orders[1] = replace(broker.orders[1], oca_group="extra")
+    broker.orders.append(replace(stop(33), order_type="LMT", oca_group="extra", limit_price=110))
+    alert = await alert_for(oms)
+
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33) if select_target else (22,), keep_perm_id=11
+    )
+
+    assert (11, 22, 33) == tuple(order.perm_id for order in alert.orders)
+    if select_target:
+        assert "confirmed" in result.lower()
+        assert broker.sent == [22, 33]
+        assert not oms.duplicate_stop_alerts()
+    else:
+        assert "sell quantity" in result.lower()
+        assert broker.sent == []
+        assert oms.duplicate_stop_alerts()
+
+
+@pytest.mark.asyncio
+async def test_partial_multi_order_completion_trips_and_recheck_never_resends(tmp_path):
+    oms, broker = make_oms(tmp_path)
+    broker.orders[1] = replace(broker.orders[1], oca_group="extra")
+    broker.orders.append(replace(stop(33), order_type="LMT", oca_group="extra", limit_price=110))
+    broker.incomplete = {33}
+    alert = await alert_for(oms)
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33), keep_perm_id=11
+    )
+    assert "could not confirm" in result.lower()
+    assert oms.kill_switch.tripped
+    assert audit(tmp_path)[-1]["result"] == "uncertain"
+    assert broker.sent == [22, 33]
+    broker.cancelled.append(replace(broker.orders.pop(), status="Cancelled"))
+    alert = oms.duplicate_stop_alerts()[0]
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33), keep_perm_id=11, recheck=True
+    )
+    assert "confirmed" in result.lower()
+    assert broker.sent == [22, 33]
+
+
+@pytest.mark.asyncio
+async def test_a_working_parent_is_never_cancelled(tmp_path):
+    oms, broker = make_oms(tmp_path)
+    broker.orders.append(replace(stop(33), order_type="LMT", parent_perm_id=22))
+    alert = await alert_for(oms)
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33), keep_perm_id=11
+    )
+    assert "parent" in result.lower()
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+async def test_later_quarantine_release_uses_completed_holding_for_other_sell_risk(tmp_path):
+    oms, broker = make_oms(tmp_path)
+    await alert_for(oms)
+    broker.orders.pop()
+    await oms.check_resting_orders()
+    assert not oms.duplicate_stop_alerts()
+    broker.orders.append(replace(stop(33), order_type="LMT", limit_price=110))
+    completed = list(broker.holdings)
+
+    async def cached_higher_holding():
+        return [replace(completed[0], quantity=20)]
+
+    broker.positions = cached_higher_holding
+    await oms.check_resting_orders()
+    assert oms.resting_order_anomalies.get("AAA.AX")
+    assert audit(tmp_path)[-1]["result"] != "quarantine-cleared"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price", [1, None])
+async def test_repriced_or_missing_trigger_on_keeper_is_refused(tmp_path, price):
+    oms, broker = make_oms(tmp_path)
+    alert = await alert_for(oms)
+    broker.orders[0] = replace(broker.orders[0], stop_price=price)
+    await oms.resolve_duplicate_stop(alert, operator="DS", cancel_perm_id=22, keep_perm_id=11)
+    assert broker.sent == []
+    assert oms.duplicate_stop_alerts()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_open_order_never_uses_completed_order_as_substitute(tmp_path):
+    oms, broker = make_oms(tmp_path)
+    alert = await alert_for(oms)
+    broker.complete_cancel = False
+    await oms.resolve_duplicate_stop(alert, operator="DS", cancel_perm_id=22, keep_perm_id=11)
+    selected = broker.orders[-1]
+    broker.orders.append(selected)
+    broker.cancelled.append(replace(selected, status="Cancelled"))
+    result = await oms.resolve_duplicate_stop(
+        alert,
+        operator="DS",
+        cancel_perm_id=22,
+        keep_perm_id=11,
+        recheck=True,
+    )
+    assert "could not confirm" in result.lower()
+    assert audit(tmp_path)[-1]["result"] == "uncertain"
+    assert broker.sent == [22]

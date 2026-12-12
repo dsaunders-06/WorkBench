@@ -11,6 +11,7 @@ leaking into `from_ib_resting_stop`'s narrow one.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -250,3 +251,130 @@ async def test_selected_stop_cancel_uses_exact_raw_order_and_rechecks_at_send(ch
         with pytest.raises(SelectedStopRefused):
             await adapter.cancel_selected_stop(expected_selected, expected_retained, 7)
         assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other-owner", "manual-bound", "manual-unbound", "owner-busy"])
+async def test_protective_cancel_session_uses_only_a_permitted_owner(monkeypatch, case):
+    from qat.config import Settings
+    from qat.data.broker.adapter import SelectedStopRefused
+
+    adapter = IBAdapter.__new__(IBAdapter)
+    adapter.settings = Settings(_env_file=None, ibkr_account_id="DUQ200898", ibkr_client_id=1)
+    adapter.read_only = False
+    requests = []
+    child = SimpleNamespace()
+
+    @asynccontextmanager
+    async def open_owner(client_id, account):
+        requests.append((client_id, account))
+        if case == "owner-busy":
+            raise SelectedStopRefused("Owner client ID is in use")
+        yield child
+
+    monkeypatch.setattr(adapter, "_open_protective_owner", open_owner)
+    owner = 0 if case.startswith("manual") else 8
+    order_id = {"manual-bound": -12, "manual-unbound": 0}.get(case, 12)
+    selected = from_ib_open_order(_trade(client_id=owner, order_id=order_id))
+    if case in {"manual-unbound", "owner-busy"}:
+        with pytest.raises(SelectedStopRefused):
+            async with adapter.protective_cancel_session((selected,)):
+                pytest.fail("no cancellable session")
+        assert requests == ([] if case == "manual-unbound" else [(8, "DUQ200898")])
+    else:
+        async with adapter.protective_cancel_session((selected,)) as route:
+            assert route is child
+        assert requests == [(owner, "DUQ200898")]
+
+
+@pytest.mark.asyncio
+async def test_completed_order_request_drains_late_end_before_reuse():
+    import asyncio
+
+    from qat.config import Settings
+
+    adapter = IBAdapter.__new__(IBAdapter)
+    adapter.settings = Settings(_env_file=None, ibkr_call_timeout_seconds=0.01)
+    calls = []
+
+    def completed(*args):
+        future = asyncio.get_running_loop().create_future()
+        calls.append(future)
+        return future
+
+    adapter.ib_client = SimpleNamespace(reqCompletedOrdersAsync=completed)
+    with pytest.raises(TimeoutError):
+        await adapter.completed_orders()
+    with pytest.raises(RuntimeError, match="still pending"):
+        await adapter.completed_orders()
+    assert len(calls) == 1
+    calls[0].set_result([])
+    adapter.settings = Settings(_env_file=None, ibkr_call_timeout_seconds=0.3)
+    next_read = asyncio.create_task(adapter.completed_orders())
+    await asyncio.sleep(0)
+    calls[1].set_result([])
+    assert await next_read == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["group", "pending_and_smaller"])
+async def test_open_order_proof_uses_raw_fields_after_book_changes(tmp_path, change):
+    from ib_async import IB, Contract, Order, OrderState
+
+    from qat.config import Settings
+    from qat.data.broker.adapter import SelectedStopRefused
+    from qat.domain.bus import EventBus
+
+    ib = IB()
+    adapter = IBAdapter(
+        ib,
+        EventBus(),
+        settings=Settings(_env_file=None, data_dir=str(tmp_path), ibkr_account_id="DUQ200898"),
+    )
+    ib.isConnected = lambda: True
+    sent = []
+    ib.cancelOrder = sent.append
+    contract = Contract(conId=31, symbol="TNE")
+    for order_id in (11, 22):
+        ib.wrapper.openOrder(
+            order_id,
+            contract,
+            Order(
+                orderId=order_id,
+                permId=100 + order_id,
+                clientId=1,
+                account="DUQ200898",
+                action="SELL",
+                orderType="STP",
+                totalQuantity=10,
+                auxPrice=90,
+            ),
+            OrderState(status="Submitted"),
+        )
+    trades = ib.openTrades()
+    for trade in trades:
+        trade.orderStatus.remaining = 10
+
+    async def snapshot():
+        return trades
+
+    adapter._all_open_orders = snapshot
+    before = await adapter.open_orders()
+    for trade in trades:
+        from dataclasses import replace
+
+        if change == "group":
+            order = replace(trade.order, ocaGroup="changed-after-display")
+            status = "Submitted"
+        else:
+            order = replace(trade.order, totalQuantity=5)
+            status = "PendingSubmit"
+        ib.wrapper.openOrder(trade.order.orderId, contract, order, OrderState(status=status))
+    after = await adapter.open_orders()
+    if change == "group":
+        assert all(row.oca_group == "changed-after-display" for row in after)
+    else:
+        assert all(row.status == "PendingSubmit" and row.total_quantity == 5 for row in after)
+    with pytest.raises(SelectedStopRefused):
+        await adapter.cancel_selected_orders((before[0],), before[1], adapter.open_order_session())
+    assert sent == []

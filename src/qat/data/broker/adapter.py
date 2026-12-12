@@ -262,6 +262,7 @@ class RestingOrder:
     tif: str = ""
     oca_type: int = 0
     filled_quantity: float = 0.0
+    parent_order_id: int = 0
 
 
 class SelectedStopRefused(ValueError):

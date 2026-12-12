@@ -29,3 +29,27 @@ def test_duplicate_stop_banner_shows_evidence_without_defaulting_to_a_cancel(
     )
     screen.duplicate_stop_button.click()
     assert screen.duplicate_stop_banner.isVisible()
+
+
+def test_cancel_confirmation_lists_every_order_and_defaults_to_abort(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    runtime = Runtime.build_demo(settings=Settings(_env_file=None, data_dir=str(tmp_path)))
+    screen = RiskConsoleScreen(runtime)
+    qtbot.addWidget(screen)
+    keep = RestingOrder("AAA.AX", "11", "sell", "STP", 10, "Submitted", perm_id=11, stop_price=90)
+    cancel = (
+        RestingOrder("AAA.AX", "22", "sell", "STP", 10, "Submitted", perm_id=22, stop_price=91),
+        RestingOrder("AAA.AX", "33", "sell", "LMT", 8, "Submitted", perm_id=33, limit_price=110),
+    )
+    calls = []
+
+    def answer(*args):
+        calls.append(args)
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    assert not screen._confirm_duplicate_cancel(cancel, keep)
+    assert len(calls) == 1
+    assert calls[0][-1] == QMessageBox.StandardButton.Cancel
+    assert all(piece in calls[0][2] for piece in ("11", "22", "33", "90", "91", "110", "8", "10"))

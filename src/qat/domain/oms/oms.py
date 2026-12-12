@@ -470,6 +470,14 @@ class OMS:
         # to acquire a position nobody asked for; sizing a new entry into it
         # sizes against a quantity with a known expiry.
         resting_anomaly = self.resting_order_anomalies.get(candidate.symbol)
+        if (
+            candidate.symbol
+            in (self.duplicate_stops.active.keys() | self.duplicate_stops.closed.keys())
+            and resting_anomaly is None
+        ):
+            return self._new_rejected_order(
+                candidate, 0.0, "protective sell stops require operator resolution"
+            )
         if resting_anomaly is not None:
             return self._new_rejected_order(
                 candidate, 0.0, f"resting order anomaly - {resting_anomaly.reason}"
@@ -4390,15 +4398,20 @@ class OMS:
         alert: DuplicateStopAlert,
         *,
         operator: str,
-        cancel_perm_id: int | None,
-        keep_perm_id: int | None,
+        cancel_perm_id: int | None = None,
+        keep_perm_id: int | None = None,
+        cancel_perm_ids: tuple[int, ...] = (),
         recheck: bool = False,
     ) -> str:
         # Serialize against sign-off and exit-recovery mutations. This action is
         # allowed while halted and never invokes the kill-switch reset path.
         async with self._signoff_lock:
             return await self.duplicate_stops.resolve(
-                alert, operator, cancel_perm_id, keep_perm_id, recheck=recheck
+                alert,
+                operator,
+                cancel_perm_ids or ((cancel_perm_id,) if cancel_perm_id else ()),
+                keep_perm_id,
+                recheck=recheck,
             )
 
     async def check_resting_orders(self) -> list[SymbolOrderDivergence]:
@@ -4440,6 +4453,7 @@ class OMS:
             return []
 
         timeout = self.duplicate_stops.timeout
+        order_session = self._open_order_session()
         try:
             async with asyncio.timeout(timeout):
                 orders = await source()
@@ -4465,6 +4479,12 @@ class OMS:
         explained_symbols = {item.symbol for item in entries_in_flight if item.side == "sell"}
         explained_symbols -= {item.symbol for item in divergences}
         self.duplicate_stops.observe(orders, positions, explained_symbols)
+        for symbol in await self.duplicate_stops.recheck_conditions(
+            orders, order_session, {item.symbol for item in divergences}
+        ):
+            anomaly = self.resting_order_anomalies.get(symbol)
+            if anomaly and anomaly.declared_by == "order-reconciler":
+                self.resting_order_anomalies.clear(symbol, operator="same-session order reconciler")
         for explained in entries_in_flight:
             logger.info(
                 "RESTING ORDER: %s %s %g rests against a FLAT book with an entry still in "
@@ -4500,7 +4520,8 @@ class OMS:
         # ⚠️ Scoped to what this scan could actually SEE. A symbol the broker
         # did not report is not evidence of anything, and counting it as clean
         # would lift a quarantine on absence of evidence.
-        diverged_now = {d.symbol for d in divergences} | self.duplicate_stops.active.keys()
+        duplicate_symbols = self.duplicate_stops.active.keys() | self.duplicate_stops.closed.keys()
+        diverged_now = {d.symbol for d in divergences} | duplicate_symbols
         scanned = {order.symbol for order in orders} | {p.symbol for p in positions}
         self.resting_order_anomalies.saw_clean_scan(scanned - diverged_now)
 
@@ -4525,7 +4546,7 @@ class OMS:
                 excess=divergence.excess,
             )
 
-            if not divergence.flat or divergence.symbol in self.duplicate_stops.active:
+            if not divergence.flat or divergence.symbol in duplicate_symbols:
                 # Reported and quarantined, never trimmed. Choosing which OCA
                 # group dies on a HELD symbol is a judgement this application
                 # should not make unattended, and getting it wrong strips the
