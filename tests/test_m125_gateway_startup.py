@@ -34,7 +34,7 @@ class _RefusingClient:
         self.attempts = 0
         self.connected = False
 
-    async def connectAsync(self, host, port, client_id, readonly=False):  # noqa: N802
+    async def connectAsync(self, host, port, client_id, readonly=False, **_kwargs):  # noqa: N802
         self.attempts += 1
         if self.attempts <= self.refusals:
             raise ConnectionRefusedError(22, "The remote computer refused the network connection")

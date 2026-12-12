@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import date
 
 import pytest
+from ib_async import StartupFetch, StartupFetchALL
 
 from qat.config import Settings
 from qat.data.broker.adapter import Order, Position, RestingOrder
@@ -1211,3 +1212,106 @@ async def test_a02_recovery_does_not_use_late_open_order_completion(tmp_path, mo
     assert broker.sent == []
     assert len(broker.legs) == 1
     assert "AAA" not in store.plans
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True], ids=["startup", "reconnect"])
+async def test_a02_client_startup_sync_cannot_trigger_duplicate_stop(
+    tmp_path, monkeypatch, reconnect
+):
+    broker = ExitBroker()
+    broker.legs = broker.legs[:1]
+
+    class StartupClient:
+        def __init__(self):
+            self.connected = reconnect
+            self.pending = None
+            self.older_ends = 0
+            self.startup_open_requests = 0
+            self.requests = 0
+
+        def isConnected(self):
+            return self.connected
+
+        def managedAccounts(self):
+            return ["DU_TEST"]
+
+        def disconnect(self):
+            self.connected = False
+            self.pending = None
+            self.older_ends = 0
+
+        def start_open_request(self):
+            self.pending = asyncio.get_running_loop().create_future()
+            return self.pending
+
+        async def connectAsync(
+            self, *_args, readonly=False, raiseSyncErrors=False, fetchFields=StartupFetchALL
+        ):
+            self.connected = True
+            if not readonly and fetchFields & StartupFetch.ORDERS_OPEN:
+                self.startup_open_requests += 1
+                try:
+                    await asyncio.wait_for(self.start_open_request(), timeout=0.01)
+                except TimeoutError:
+                    if raiseSyncErrors:
+                        self.disconnect()
+                        raise ConnectionError("open orders request timed out") from None
+                    # The old End completes the first recovery read before its
+                    # own rows arrive. That read's End then hits the next one.
+                    self.older_ends = 2
+
+        def reqAllOpenOrdersAsync(self):
+            self.requests += 1
+            future = self.start_open_request()
+            if self.older_ends:
+                self.older_ends -= 1
+                rows = []
+            else:
+                rows = list(broker.legs)
+            asyncio.get_running_loop().call_soon(self.end, rows)
+            return future
+
+        def end(self, rows):
+            pending, self.pending = self.pending, None
+            if pending is not None and not pending.done():
+                pending.set_result(rows)
+
+    client = StartupClient()
+    settings = Settings(
+        _env_file=None,
+        data_dir=str(tmp_path),
+        ibkr_account_id="DU_TEST",
+        ibkr_call_timeout_seconds=1.0,
+    )
+    adapter = IBAdapter(
+        client,
+        EventBus(),
+        settings=settings,
+        initial_backoff_seconds=0,
+        max_connect_attempts=1,
+        max_reconnect_attempts=1,
+    )
+    monkeypatch.setattr(broker, "open_orders", adapter._all_open_orders)
+    oms = make_oms(broker, tmp_path)
+    latch_execution_hold(oms)
+    store = oms._exit_recovery
+    assert store is not None
+    store.put(ExitRecovery("AAA", 100, 90))
+
+    try:
+        if reconnect:
+            await adapter._reconnect_with_backoff()
+        else:
+            await adapter.connect()
+
+        await oms.recover_exit_protection()
+
+        assert broker.sent == []
+        assert len(broker.legs) == 1
+        assert "AAA" not in store.plans
+        assert oms.kill_switch.tripped
+        assert client.startup_open_requests == 0
+        assert client.requests == 1
+    finally:
+        await adapter.disconnect()

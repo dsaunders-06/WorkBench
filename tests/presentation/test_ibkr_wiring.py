@@ -51,7 +51,13 @@ class FakeIB:
         return self.connected
 
     async def connectAsync(
-        self, host: str, port: int, clientId: int, timeout: float = 4.0, readonly: bool = False
+        self,
+        host: str,
+        port: int,
+        clientId: int,
+        timeout: float = 4.0,
+        readonly: bool = False,
+        **_kwargs: Any,
     ) -> None:
         self.connected = True
         self.connect_args = {

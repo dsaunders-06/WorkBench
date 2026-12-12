@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 from zoneinfo import ZoneInfo
 
-from ib_async import ExecutionFilter
+from ib_async import ExecutionFilter, StartupFetch, StartupFetchALL
 from ib_async import Position as IBPosition
 
 from qat.config import Settings
@@ -278,6 +278,7 @@ class IBAdapter:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._execution_position_request: asyncio.Future[list[IBPosition]] | None = None
         self._open_orders_request: asyncio.Future[list[Any]] | None = None
+        self._open_orders_sync_blocked = False
         self._orders: dict[str, Order] = {}
         # symbol -> contract carrying IBKR's conId. See `_qualified_contract`.
         self._qualified_contracts: dict[str, object] = {}
@@ -456,6 +457,7 @@ class IBAdapter:
         waiting will not fix, and the original exception is raised so the
         operator sees the real reason rather than a timeout.
         """
+        self._open_orders_sync_blocked = True
         if (
             self.settings.market == "ASX"
             and not self.read_only
@@ -465,12 +467,7 @@ class IBAdapter:
         last: Exception | None = None
         for attempt in range(1, self.max_connect_attempts + 1):
             try:
-                await self.ib_client.connectAsync(
-                    self.settings.ibkr_host,
-                    self.settings.ibkr_port,
-                    self.settings.ibkr_client_id,
-                    readonly=self.read_only,
-                )
+                await self._connect_session()
             except Exception as exc:  # noqa: BLE001 - any connect failure is a retry
                 last = exc
                 if attempt == self.max_connect_attempts:
@@ -499,7 +496,7 @@ class IBAdapter:
             except ValueError:
                 self.ib_client.disconnect()
                 raise
-            self._reset_execution_position_request()
+            self._open_orders_sync_blocked = False
             # ⚠️ ASK FOR THE FREE DELAYED TIER, OR IBKR ANSWERS NOTHING.
             #
             # `reqMarketDataType` defaults to 1 (real-time) on every new API
@@ -588,21 +585,44 @@ class IBAdapter:
         )
         raise last if last is not None else RuntimeError("IBKR connect failed")
 
+    async def _connect_session(self) -> None:
+        async with self._open_orders_gate():
+            self._open_orders_sync_blocked = True
+            if self.ib_client.isConnected():
+                self.ib_client.disconnect()
+            self._discard_snapshot_requests()
+            try:
+                # Both ib_async open-order calls use the same untagged End.
+                # Only the adapter's account-wide request may own that stream.
+                await self.ib_client.connectAsync(
+                    self.settings.ibkr_host,
+                    self.settings.ibkr_port,
+                    self.settings.ibkr_client_id,
+                    readonly=self.read_only,
+                    raiseSyncErrors=True,
+                    fetchFields=StartupFetchALL & ~StartupFetch.ORDERS_OPEN,
+                )
+            except BaseException:
+                self.ib_client.disconnect()
+                raise
+
     async def disconnect(self) -> None:
+        self._open_orders_sync_blocked = True
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
         self.ib_client.disconnect()
-        self._reset_execution_position_request()
+        self._discard_snapshot_requests()
 
-    def _reset_execution_position_request(self) -> None:
-        pending = self._execution_position_request
-        if pending is not None:
-            if not pending.done():
-                pending.cancel()
-            elif not pending.cancelled():
-                pending.exception()
+    def _discard_snapshot_requests(self) -> None:
+        for pending in (self._execution_position_request, self._open_orders_request):
+            if pending is not None:
+                if not pending.done():
+                    pending.cancel()
+                elif not pending.cancelled():
+                    pending.exception()
         self._execution_position_request = None
+        self._open_orders_request = None
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -620,16 +640,12 @@ class IBAdapter:
         return True
 
     async def _reconnect_with_backoff(self) -> None:
+        self._open_orders_sync_blocked = True
         for attempt in range(self.max_reconnect_attempts):
             delay = min(self.max_backoff_seconds, self.initial_backoff_seconds * (2**attempt))
             await asyncio.sleep(delay)
             try:
-                await self.ib_client.connectAsync(
-                    self.settings.ibkr_host,
-                    self.settings.ibkr_port,
-                    self.settings.ibkr_client_id,
-                    readonly=self.read_only,
-                )
+                await self._connect_session()
             except Exception as exc:  # noqa: BLE001 - any connect failure just means "retry"
                 logger.warning("IBKR reconnect attempt %d failed: %s", attempt + 1, exc)
                 continue
@@ -638,7 +654,7 @@ class IBAdapter:
                     self._require_managed_account()
                 except ValueError:
                     self.ib_client.disconnect()
-                    self._reset_execution_position_request()
+                    self._discard_snapshot_requests()
                     logger.critical("IBKR reconnect exposed a different managed account set")
                     await self.bus.publish(
                         KillSwitchEvent(
@@ -647,7 +663,7 @@ class IBAdapter:
                         )
                     )
                     return
-                self._reset_execution_position_request()
+                self._open_orders_sync_blocked = False
                 logger.info("IBKR reconnected after %d attempt(s)", attempt + 1)
                 return
 
@@ -659,11 +675,16 @@ class IBAdapter:
             )
         )
 
+    def _require_open_order_sync(self) -> None:
+        if getattr(self, "_open_orders_sync_blocked", False):
+            raise ConnectionError("IBKR open orders unavailable until synchronization completes")
+
     def _check_not_read_only(self) -> None:
         if self.read_only:
             raise ReadOnlyModeError(
                 "IBAdapter is in read-only mode - cannot place/modify/cancel orders"
             )
+        self._require_open_order_sync()
 
     _SIZE_LIMIT_PATTERN = re.compile(r"Size Limit of (\d+)")
 
@@ -1533,6 +1554,7 @@ class IBAdapter:
                     ):
                         contract = held
                         break
+        self._require_open_order_sync()
         if order.is_bracket:
             return await self._place_bracket(order, contract)
         if order.order_type == "stop" and order.take_profit_price is not None:
@@ -1660,6 +1682,7 @@ class IBAdapter:
     async def modify_order(self, order_id: str, **changes: object) -> Order:
         self._check_not_read_only()
         order = await self._known_order(order_id)
+        self._require_open_order_sync()
         # M123. The re-priced value has to be on a tick too. A split-adjusted
         # stop is the old level divided by the ratio, which lands off the grid
         # far more often than it lands on it - and a rejected adjustment leaves
@@ -1755,6 +1778,7 @@ class IBAdapter:
         """
         self._check_not_read_only()
         order = await self._known_order(order_id)
+        self._require_open_order_sync()
         ib_order = self._ib_orders.get(order_id)
         group = self._ib_groups.get(order_id) or ([ib_order] if ib_order is not None else [])
         if not group:
@@ -1786,6 +1810,7 @@ class IBAdapter:
                     getattr(trade.order, "orderId", "?"),
                     getattr(getattr(trade, "orderStatus", None), "status", "?"),
                 )
+                self._require_open_order_sync()
                 self.ib_client.cancelOrder(trade.order)
 
         # ⚠️ OPTIMISTIC - no broker confirmation yet, only that `cancelOrder`
@@ -2260,17 +2285,21 @@ class IBAdapter:
         ownership of the shared open-orders response until its End arrives.
         Otherwise that late End could falsely complete a new request as empty.
         """
+        self._require_open_order_sync()
         request = getattr(self.ib_client, "reqAllOpenOrdersAsync", None)
         if not callable(request):
             return None
         async with self._open_orders_gate():
+            self._require_open_order_sync()
             pending = getattr(self, "_open_orders_request", None)
             if pending is not None and not pending.done():
                 raise RuntimeError("An earlier IBKR open-order request is still pending")
             if pending is not None and not pending.cancelled():
                 pending.exception()
             self._open_orders_request = asyncio.ensure_future(request())
-            return await self._call(asyncio.shield(self._open_orders_request), "reqAllOpenOrders")
+            orders = await self._call(asyncio.shield(self._open_orders_request), "reqAllOpenOrders")
+            self._require_open_order_sync()
+            return orders
 
     async def positions(self) -> list[Position]:
         """Held positions, carrying the broker's mark (item 45).

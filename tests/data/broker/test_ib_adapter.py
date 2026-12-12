@@ -43,7 +43,13 @@ class FakeIBClient:
         return self.connected
 
     async def connectAsync(
-        self, host: str, port: int, clientId: int, timeout: float = 4.0, readonly: bool = False
+        self,
+        host: str,
+        port: int,
+        clientId: int,
+        timeout: float = 4.0,
+        readonly: bool = False,
+        **_kwargs: Any,
     ) -> None:
         self.connect_calls += 1
         if self.connect_should_fail:
@@ -354,3 +360,110 @@ def test_live_mode_against_a_paper_port_still_constructs():
 
     adapter = IBAdapter(client, bus, settings=settings, live_trading_confirmed=True)
     assert adapter is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True], ids=["startup", "reconnect"])
+async def test_open_orders_are_unavailable_during_and_after_failed_sync(reconnect):
+    class SyncClient(FakeIBClient):
+        def __init__(self):
+            super().__init__()
+            self.started = asyncio.Event()
+            self.finish = asyncio.Event()
+            self.failed_sync = True
+            self.requests = 0
+
+        async def connectAsync(self, *_args, raiseSyncErrors=False, **_kwargs):
+            self.connected = True
+            self.started.set()
+            await self.finish.wait()
+            if self.failed_sync:
+                raise ConnectionError("simulated startup synchronization failure")
+
+        async def reqAllOpenOrdersAsync(self):
+            self.requests += 1
+            return []
+
+    client = SyncClient()
+    settings = Settings(_env_file=None, ibkr_account_id="DU_TEST")
+    adapter = IBAdapter(
+        client,
+        EventBus(),
+        settings=settings,
+        initial_backoff_seconds=0,
+        max_connect_attempts=1,
+        max_reconnect_attempts=1,
+    )
+    connect = adapter._reconnect_with_backoff if reconnect else adapter.connect
+    syncing = asyncio.create_task(connect())
+    await asyncio.wait_for(client.started.wait(), timeout=1)
+    try:
+        with pytest.raises(ConnectionError, match="synchronization"):
+            await adapter.open_orders()
+        with pytest.raises(ConnectionError, match="synchronization"):
+            await adapter.place_order(
+                Order("BHP.AX", "sell", 10, "stop-id", order_type="stop", stop_price=50)
+            )
+        assert client.requests == 0
+        assert client.placed_orders == []
+    finally:
+        client.finish.set()
+        if reconnect:
+            await syncing
+        else:
+            with pytest.raises(ConnectionError, match="simulated startup"):
+                await syncing
+
+    with pytest.raises(ConnectionError, match="synchronization"):
+        await adapter.open_orders()
+    assert client.requests == 0
+    assert not client.connected
+
+    client.failed_sync = False
+    try:
+        await connect()
+        assert await adapter.open_orders() == []
+        assert client.requests == 1
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_invalidates_an_outstanding_open_order_snapshot():
+    class PendingBookClient(FakeIBClient):
+        def __init__(self):
+            super().__init__()
+            self.read_started = asyncio.Event()
+            self.old_response = asyncio.get_running_loop().create_future()
+            self.requests = 0
+
+        async def reqAllOpenOrdersAsync(self):
+            self.requests += 1
+            if self.requests == 1:
+                self.read_started.set()
+                return await self.old_response
+            return []
+
+    client = PendingBookClient()
+    adapter = IBAdapter(
+        client,
+        EventBus(),
+        settings=Settings(_env_file=None, ibkr_account_id="DU_TEST"),
+        initial_backoff_seconds=0,
+        max_reconnect_attempts=1,
+    )
+    await adapter.connect()
+    try:
+        old_read = asyncio.create_task(adapter.open_orders())
+        await asyncio.wait_for(client.read_started.wait(), timeout=1)
+        reconnecting = asyncio.create_task(adapter._reconnect_with_backoff())
+        await asyncio.sleep(0)
+        client.old_response.set_result([])
+        with pytest.raises(ConnectionError, match="synchronization"):
+            await old_read
+        await reconnecting
+        assert client.connect_calls == 2
+        assert await adapter.open_orders() == []
+        assert client.requests == 2
+    finally:
+        await adapter.disconnect()

@@ -79,6 +79,10 @@ A saved watchdog restoration plan stays held during restart recovery.
 An existing exit handoff can still restore its captured stop after a halt.
 A timed-out account-wide open-order request must drain before another is
 issued, so its late completion cannot present an empty book to recovery.
+Startup and reconnect leave the open-order stream to the adapter's
+account-wide request. Order actions and inventory reads stay blocked while
+the connection is synchronizing and after failed synchronization. A fresh
+connection fences off callbacks from the old transport.
 The approved in-place GTC renewal path continues to require exact broker
 terms and human sign-off. [Watchdog design and scope](../docs/PROTECTION_WATCHDOG.md)
 

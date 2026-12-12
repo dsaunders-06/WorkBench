@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from ib_async import AccountValue, Contract, Position
+from ib_async import AccountValue, Contract, Position, StartupFetch, StartupFetchALL
 from ib_async.order import Order as IBOrder
 from ib_async.order import Trade
 
@@ -27,6 +27,9 @@ class IBClientProtocol(Protocol):
         clientId: int,
         timeout: float = 4.0,
         readonly: bool = False,
+        *,
+        raiseSyncErrors: bool = False,
+        fetchFields: StartupFetch = StartupFetchALL,
     ) -> None: ...
 
     def disconnect(self) -> None: ...

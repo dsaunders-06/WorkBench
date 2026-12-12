@@ -31,7 +31,10 @@ class FakeClient:
         self.calls: list[object] = []
         self.source_time = datetime.now(UTC) - timedelta(minutes=20)
 
-    async def connectAsync(self, host, port, client_id, *, readonly):
+    def isConnected(self):
+        return any(isinstance(call, tuple) and call[0] == "connect" for call in self.calls)
+
+    async def connectAsync(self, host, port, client_id, *, readonly, **_kwargs):
         self.calls.append(("connect", host, port, client_id, readonly))
 
     def managedAccounts(self):
