@@ -51,6 +51,7 @@ from qat.domain.events import (
     OrderRejectedEvent,
 )
 from qat.domain.oms.anomaly import PositionAnomalyStore
+from qat.domain.oms.duplicate_stop_resolution import DuplicateStopAlert, DuplicateStopResolution
 from qat.domain.oms.exit_recovery import ExitAttempt, ExitRecovery, ExitRecoveryStore
 from qat.domain.oms.order_identity import OrderIdentityStore
 from qat.domain.oms.protection_watchdog import (
@@ -350,6 +351,15 @@ class OMS:
         # on 24 August.
         self.resting_order_anomalies = RestingOrderAnomalyStore(
             settings.data_dir if settings is not None else None
+        )
+        read_settings = settings or risk_engine.settings
+        self.resting_orders_read_error: str | None = None
+        self.duplicate_stops = DuplicateStopResolution(
+            broker,
+            self.resting_order_anomalies,
+            kill_switch,
+            read_settings.data_dir,
+            read_settings.ibkr_call_timeout_seconds,
         )
         # The corporate-action monitor, when one is running (M39). Optional,
         # so an OMS built without it refuses exactly what it refused before.
@@ -4372,6 +4382,25 @@ class OMS:
                 await self._verify_execution_holds()
         return bool(unexplained)
 
+    def duplicate_stop_alerts(self) -> list[DuplicateStopAlert]:
+        return sorted(self.duplicate_stops.active.values(), key=lambda alert: alert.symbol)
+
+    async def resolve_duplicate_stop(
+        self,
+        alert: DuplicateStopAlert,
+        *,
+        operator: str,
+        cancel_perm_id: int | None,
+        keep_perm_id: int | None,
+        recheck: bool = False,
+    ) -> str:
+        # Serialize against sign-off and exit-recovery mutations. This action is
+        # allowed while halted and never invokes the kill-switch reset path.
+        async with self._signoff_lock:
+            return await self.duplicate_stops.resolve(
+                alert, operator, cancel_perm_id, keep_perm_id, recheck=recheck
+            )
+
     async def check_resting_orders(self) -> list[SymbolOrderDivergence]:
         """Orders resting at the broker that the book cannot justify (M141).
 
@@ -4410,7 +4439,20 @@ class OMS:
             )
             return []
 
-        orders = await source()
+        timeout = self.duplicate_stops.timeout
+        try:
+            async with asyncio.timeout(timeout):
+                orders = await source()
+        except TimeoutError:
+            self.resting_orders_read_error = f"Open-order read timed out after {timeout:g} s."
+            raise
+        except asyncio.CancelledError:
+            self.resting_orders_read_error = "Open-order read was interrupted before completion."
+            raise
+        except Exception as exc:
+            self.resting_orders_read_error = f"Broker open-order read failed: {exc}"
+            raise
+        self.resting_orders_read_error = None
         positions = await self.broker.positions()
         working = [order for order in orders if order.status in WORKING_STATUSES]
         divergences = unjustified_resting_risk(orders, positions)
@@ -4420,6 +4462,9 @@ class OMS:
         # silently dropped. See `explain_entries_in_flight` for what this gives
         # up and why it cannot become permanent.
         divergences, entries_in_flight = explain_entries_in_flight(divergences, orders, positions)
+        explained_symbols = {item.symbol for item in entries_in_flight if item.side == "sell"}
+        explained_symbols -= {item.symbol for item in divergences}
+        self.duplicate_stops.observe(orders, positions, explained_symbols)
         for explained in entries_in_flight:
             logger.info(
                 "RESTING ORDER: %s %s %g rests against a FLAT book with an entry still in "
@@ -4455,7 +4500,7 @@ class OMS:
         # ⚠️ Scoped to what this scan could actually SEE. A symbol the broker
         # did not report is not evidence of anything, and counting it as clean
         # would lift a quarantine on absence of evidence.
-        diverged_now = {d.symbol for d in divergences}
+        diverged_now = {d.symbol for d in divergences} | self.duplicate_stops.active.keys()
         scanned = {order.symbol for order in orders} | {p.symbol for p in positions}
         self.resting_order_anomalies.saw_clean_scan(scanned - diverged_now)
 
@@ -4480,7 +4525,7 @@ class OMS:
                 excess=divergence.excess,
             )
 
-            if not divergence.flat:
+            if not divergence.flat or divergence.symbol in self.duplicate_stops.active:
                 # Reported and quarantined, never trimmed. Choosing which OCA
                 # group dies on a HELD symbol is a judgement this application
                 # should not make unattended, and getting it wrong strips the

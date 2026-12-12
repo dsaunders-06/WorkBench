@@ -211,3 +211,42 @@ async def test_unavailable_order_query_is_not_an_empty_book(monkeypatch):
 @pytest.mark.asyncio
 async def test_a_successful_empty_order_query_remains_empty(monkeypatch):
     assert await _adapter([], monkeypatch).open_orders() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "linked", "partial", "session", "keep-gone"])
+async def test_selected_stop_cancel_uses_exact_raw_order_and_rechecks_at_send(change):
+    from qat.config import Settings
+    from qat.data.broker.adapter import SelectedStopRefused
+
+    selected = _trade(perm_id=11, order_id=1)
+    retained = _trade(perm_id=22, order_id=2)
+    for trade in (selected, retained):
+        trade.contract.conId = 123
+        trade.orderStatus.filled = 0
+    expected_selected = from_ib_open_order(selected)
+    expected_retained = from_ib_open_order(retained)
+    rows = [selected, retained]
+    calls = []
+    client = SimpleNamespace(
+        openTrades=lambda: rows, isConnected=lambda: True, cancelOrder=calls.append
+    )
+    adapter = IBAdapter.__new__(IBAdapter)
+    adapter.ib_client = client
+    adapter.settings = Settings(_env_file=None, ibkr_account_id="DUQ200898", ibkr_client_id=1)
+    adapter.read_only = False
+    adapter._open_order_session_id = 8 if change == "session" else 7
+    if change == "linked":
+        selected.order.parentId = 99
+    if change == "partial":
+        selected.orderStatus.filled = 1
+    if change == "keep-gone":
+        rows.remove(retained)
+
+    if change is None:
+        await adapter.cancel_selected_stop(expected_selected, expected_retained, 7)
+        assert calls == [selected.order]
+    else:
+        with pytest.raises(SelectedStopRefused):
+            await adapter.cancel_selected_stop(expected_selected, expected_retained, 7)
+        assert calls == []

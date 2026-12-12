@@ -261,6 +261,11 @@ class RestingOrder:
     # Raw broker time-in-force. An absent value is not proof of GTC.
     tif: str = ""
     oca_type: int = 0
+    filled_quantity: float = 0.0
+
+
+class SelectedStopRefused(ValueError):
+    """A selected stop cancellation was refused before any broker call to cancel."""
 
 
 @dataclass(slots=True)

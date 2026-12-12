@@ -12,7 +12,7 @@ from collections.abc import Coroutine
 from typing import Any
 
 import pandas as pd
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -27,10 +27,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from qat.data.broker.adapter import RestingOrder
 from qat.domain import market_calendar as mc
 from qat.domain.display_dates import format_display_date, format_session_time
 from qat.domain.evaluation.refusals import load_risk_decisions, summarise_refusals
 from qat.domain.events import MarketDataEvent
+from qat.domain.oms.duplicate_stop_resolution import DuplicateStopAlert
 from qat.presentation import theme
 from qat.presentation.runtime import Runtime
 from qat.presentation.ui_level import UiLevel
@@ -130,6 +132,21 @@ class RiskConsoleScreen(QWidget):
         self.kill_switch_button.clicked.connect(self._on_kill_switch_clicked)
         layout.addWidget(self.kill_switch_button)
         self._refresh_kill_switch_button()
+
+        self.duplicate_stop_banner = QLabel()
+        self.duplicate_stop_banner.setTextFormat(Qt.TextFormat.PlainText)
+        self.duplicate_stop_banner.setWordWrap(True)
+        self.duplicate_stop_banner.setStyleSheet(theme.banner(theme.WARNING))
+        layout.addWidget(self.duplicate_stop_banner)
+        self.duplicate_stop_button = QPushButton("Review protective stops…")
+        self.duplicate_stop_button.clicked.connect(self._on_duplicate_stop_clicked)
+        layout.addWidget(self.duplicate_stop_button)
+        self.open_order_read_warning = QLabel()
+        self.open_order_read_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self.open_order_read_warning.setWordWrap(True)
+        self.open_order_read_warning.setStyleSheet(theme.banner(theme.WARNING))
+        layout.addWidget(self.open_order_read_warning)
+        self._refresh_protective_stops()
 
         kpi_row = QHBoxLayout()
         self.var95_tile = KpiTile("Portfolio VaR (95%)")
@@ -293,8 +310,114 @@ class RiskConsoleScreen(QWidget):
         self._refresh_risk_tiles()
         self._refresh_correlation_table()
         self._refresh_anomalies()
+        self._refresh_protective_stops()
         self.refresh_refusals()
         self.refresh_binding_pairs()
+
+    @staticmethod
+    def _choose_stop(parent: QWidget, title: str, label: str, choices: list[str]) -> str | None:
+        items = ["Choose an option", *choices]
+        choice, ok = QInputDialog.getItem(parent, title, label, items, 0, False)
+        return choice if ok and choice in choices else None
+
+    @staticmethod
+    def _stop_text(order: RestingOrder, alert: DuplicateStopAlert) -> str:
+        price = f"{order.stop_price:g}" if order.stop_price is not None else "unknown"
+        origin = "QAT" if order.perm_id in alert.qat_perm_ids else "origin unverified"
+        if order.owner_client_id is not None:
+            origin += f", client {order.owner_client_id}"
+        if order.order_ref:
+            origin += f", ref {order.order_ref}"
+        recommendation = (
+            " (recommended to keep)" if order.perm_id == alert.recommended_perm_id else ""
+        )
+        return (
+            f"Perm ID {order.perm_id or 'unknown'}  {order.quantity:g} shares  "
+            f"stop {price}  {origin}{recommendation}"
+        )
+
+    def _refresh_protective_stops(self) -> None:
+        oms = self.runtime.oms
+        alerts = oms.duplicate_stop_alerts()
+        lines = ["Protective stops need review"] if alerts else []
+        for alert in alerts:
+            quantity = f"{alert.held_quantity:g}" if alert.held_quantity is not None else "unknown"
+            lines.append(f"{alert.symbol}  QAT holding {quantity}")
+            lines.extend(self._stop_text(stop, alert) for stop in alert.stops)
+            if alert.symbol in oms.duplicate_stops.notices:
+                lines.append(oms.duplicate_stops.notices[alert.symbol])
+        self.duplicate_stop_banner.setText("\n".join(lines))
+        self.duplicate_stop_banner.setVisible(bool(lines))
+        self.duplicate_stop_button.setVisible(bool(alerts))
+        warning = oms.duplicate_stops.journal_error or oms.resting_orders_read_error or ""
+        self.open_order_read_warning.setText(warning)
+        self.open_order_read_warning.setVisible(bool(warning))
+
+    def _on_duplicate_stop_clicked(self) -> None:
+        oms = self.runtime.oms
+        alerts = {alert.symbol: alert for alert in oms.duplicate_stop_alerts()}
+        symbol = self._choose_stop(self, "Review protective stops", "Symbol", list(alerts))
+        if symbol is None:
+            return
+        alert = alerts[symbol]
+        operator = self.runtime.settings.operator_name.strip()
+        if not operator:
+            QMessageBox.warning(self, "Operator name required", "Configure an operator name first.")
+            return
+        pending = oms.duplicate_stops.pending.get(symbol)
+        defer = "Keep both for now"
+        recheck = "Recheck last cancellation"
+        stop_choices = {
+            self._stop_text(stop, alert): stop.perm_id for stop in alert.stops if stop.perm_id
+        }
+        choices = [defer, recheck] if pending else [defer, *stop_choices]
+        keep = self._choose_stop(self, f"{symbol} protective stops", "Stop to keep", choices)
+        if keep is None:
+            return
+        if keep == defer:
+            self._schedule(self._resolve_duplicate_stop(alert, operator, None, None))
+        elif keep == recheck and pending:
+            self._schedule(self._resolve_duplicate_stop(alert, operator, *pending, recheck=True))
+        else:
+            cancel = self._choose_stop(
+                self,
+                f"{symbol} protective stops",
+                "Stop to cancel",
+                [choice for choice in stop_choices if choice != keep],
+            )
+            if cancel is not None:
+                self._schedule(
+                    self._resolve_duplicate_stop(
+                        alert,
+                        operator,
+                        stop_choices[cancel],
+                        stop_choices[keep],
+                    )
+                )
+
+    async def _resolve_duplicate_stop(
+        self,
+        alert: DuplicateStopAlert,
+        operator: str,
+        cancel: int | None,
+        keep: int | None,
+        *,
+        recheck: bool = False,
+    ) -> None:
+        self.duplicate_stop_button.setEnabled(False)
+        try:
+            message = await self.runtime.oms.resolve_duplicate_stop(
+                alert,
+                operator=operator,
+                cancel_perm_id=cancel,
+                keep_perm_id=keep,
+                recheck=recheck,
+            )
+            self._refresh_protective_stops()
+            self._refresh_anomalies()
+            QMessageBox.information(self, "Protective stop resolution", message)
+        finally:
+            self.duplicate_stop_button.setEnabled(True)
 
     def _refresh_corporate_actions(self) -> None:
         monitor = getattr(self.runtime, "corporate_action_monitor", None)
@@ -484,6 +607,11 @@ class RiskConsoleScreen(QWidget):
         operator = self.runtime.settings.operator_name.strip()
         if not operator:
             QMessageBox.warning(self, "Operator name required", "Configure an operator name first.")
+            return
+        if symbol in self.runtime.oms.duplicate_stops.active:
+            QMessageBox.warning(
+                self, "Protective stops need review", "Resolve the protective stops first."
+            )
             return
         self.runtime.oms.resting_order_anomalies.clear(symbol, operator=operator)
         self._refresh_anomalies()

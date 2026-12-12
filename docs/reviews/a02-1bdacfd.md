@@ -10,17 +10,18 @@ The reviewer confirmed that the production OMS, adapter, and live CLI wiring hav
 
 ## Engineering verification on the reviewed commit
 
-The earlier full run passed 4,840 tests and failed three tests whose synthetic broker paths lacked completed position responses. The updated offline fixtures cover the live-exit pricing reconciliation, read-only protective-stop verification, and five-position close rehearsal. All three passed in the focused rerun alongside the A02, OMS, and adapter tests.
+The full run started on `7d60574aa8c7c62dcb5fd9e4462c6ffc735f89c8` reported 3 failed, 4,840 passed and 25 skipped in 652.81 seconds, with pytest status 1. Its three failures were the synthetic broker paths that lacked completed position responses. The updated offline fixtures cover the live-exit pricing reconciliation, read-only protective-stop verification, and five-position close rehearsal. All three passed in the focused rerun alongside the A02, OMS, and adapter tests.
 
 ```text
 255 passed in 47.28s
 pytest.main exit status: 0
 ```
 
-The full suite used writable scratch space for the historical ledger CLI tests. It crossed the Sydney date rollover. Three Risk Console tests failed after collecting their fixture date before the rollover and reading today's new date during execution. The Risk Console, its date and reporting code, and the fixture have the same content as at `9549bf3`. The full Risk Console test file passed in a fresh run.
+The separate full run on `1bdacfdf12b37096f8c68e0abf5bb33027aac746` used writable scratch space for the historical ledger CLI tests. It crossed the Sydney date rollover. Three Risk Console tests failed after collecting their fixture date before the rollover and reading today's new date during execution. The Risk Console, its date and reporting code, and the fixture have the same content as at `9549bf3`. The full Risk Console test file passed in a fresh run.
 
 ```text
-Full suite: 3 failed, 4840 passed, 25 skipped, 1096 warnings in 627.68s
+Full suite on 1bdacfd: 3 failed, 4840 passed, 25 skipped, 1096 warnings in 627.68s
+Full suite pytest.main exit status: 1
 Risk Console rerun: 21 passed in 16.61s
 Risk Console pytest.main exit status: 0
 ```

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -92,7 +93,26 @@ class MainWindow(QMainWindow):
         tabs.addTab(DashboardScreen(runtime), "Dashboard")
         tabs.addTab(WorkbenchScreen(runtime), "Strategy Workbench")
         tabs.addTab(RegimeMonitorScreen(runtime), "Regime Monitor")
-        tabs.addTab(RiskConsoleScreen(runtime), "Risk Console")
+        risk_console = RiskConsoleScreen(runtime)
+        tabs.addTab(risk_console, "Risk Console")
+        order_alert = QPushButton()
+        order_alert.setStyleSheet(theme.banner(theme.WARNING))
+        order_alert.clicked.connect(lambda: tabs.setCurrentWidget(risk_console))
+        layout.addWidget(order_alert)
+
+        def refresh_order_alert() -> None:
+            oms = runtime.oms
+            alerts = oms.duplicate_stop_alerts()
+            warning = oms.duplicate_stops.journal_error or oms.resting_orders_read_error
+            names = ", ".join(alert.symbol for alert in alerts)
+            text = f"Protective stops need review · {names}" if alerts else warning or ""
+            order_alert.setText(text)
+            order_alert.setVisible(bool(text))
+
+        self._order_alert_timer = QTimer(self)
+        self._order_alert_timer.timeout.connect(refresh_order_alert)
+        self._order_alert_timer.start(2000)
+        refresh_order_alert()
         tabs.addTab(AiAdvisorScreen(runtime), "AI Advisor")
         tabs.addTab(BlotterScreen(runtime), "Order Blotter")
         shadow_runner = getattr(runtime, "shadow_runner", None)

@@ -44,6 +44,7 @@ from qat.data.broker.adapter import (
     PriceObservation,
     RestingOrder,
     RestingStopOrder,
+    SelectedStopRefused,
     balances_from_summary,
 )
 from qat.data.broker.foreign_orders import ForeignOrderQuarantine
@@ -1776,6 +1777,82 @@ class IBAdapter:
             if getattr(leg, "orderType", None) == order_type:
                 return leg
         return None
+
+    async def cancel_selected_stop(
+        self, selected: RestingOrder, retained: RestingOrder, session: int
+    ) -> None:
+        """Send one raw cancellation with no group expansion or automatic retry."""
+        if self.read_only or not self.ib_client.isConnected():
+            raise SelectedStopRefused("The broker connection cannot cancel orders.")
+        try:
+            self._require_open_order_sync(session=session)
+        except ConnectionError as exc:
+            raise SelectedStopRefused(str(exc)) from exc
+        if (
+            not selected.perm_id
+            or not selected.broker_order_id
+            or selected.perm_id == retained.perm_id
+            or selected.account != self.settings.ibkr_account_id
+            or selected.owner_client_id != self.settings.ibkr_client_id
+        ):
+            raise SelectedStopRefused("The selected stop lacks a cancellable broker identity.")
+        read_trades = getattr(self.ib_client, "openTrades", None)
+        if not callable(read_trades):
+            raise SelectedStopRefused("The broker cannot recheck the stop identities at send.")
+        live = list(read_trades())
+        selected_matches = [trade for trade in live if trade.order.permId == selected.perm_id]
+        retained_matches = [trade for trade in live if trade.order.permId == retained.perm_id]
+        if len(selected_matches) != 1 or len(retained_matches) != 1:
+            raise SelectedStopRefused(
+                "The selected or retained stop is no longer uniquely working."
+            )
+        chosen = selected_matches[0]
+        kept = retained_matches[0]
+        if (
+            from_ib_open_order(chosen, self.settings.market) != selected
+            or from_ib_open_order(kept, self.settings.market) != retained
+        ):
+            raise SelectedStopRefused("The selected or retained stop changed before cancellation.")
+        if (
+            selected.status not in {"Submitted", "PreSubmitted"}
+            or retained.status not in {"Submitted", "PreSubmitted"}
+            or selected.filled_quantity != 0
+            or retained.filled_quantity != 0
+        ):
+            raise SelectedStopRefused("A partially filled or non-working stop cannot be used.")
+
+        leg = chosen.order
+        if (
+            getattr(leg, "parentId", 0)
+            or selected.parent_perm_id
+            or selected.oca_group
+            or any(
+                getattr(trade.order, "parentId", 0) == selected.broker_order_id
+                and trade.order.clientId == leg.clientId
+                or getattr(trade.order, "parentPermId", 0) == selected.perm_id
+                for trade in live
+                if trade is not chosen
+            )
+        ):
+            raise SelectedStopRefused(
+                "The selected stop has linked legs. A single cancel is unsafe."
+            )
+        kept_parent_id = int(getattr(kept.order, "parentId", 0) or 0)
+        if any(
+            (
+                (
+                    kept_parent_id
+                    and trade.order.orderId == kept_parent_id
+                    and trade.order.clientId == kept.order.clientId
+                )
+                or (retained.parent_perm_id and trade.order.permId == retained.parent_perm_id)
+            )
+            and trade.orderStatus.status not in TERMINAL_STATUSES
+            for trade in live
+            if trade is not kept
+        ):
+            raise SelectedStopRefused("The retained stop still depends on a working parent order.")
+        self.ib_client.cancelOrder(leg)
 
     async def cancel_order(self, order_id: str) -> Order:
         """Cancel the order, and everything attached to it, VERIFIED.

@@ -19,7 +19,7 @@ wins, and these tests pin it.
 from __future__ import annotations
 
 import csv
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -41,9 +41,14 @@ _MARKET = "ASX"  # Settings here takes the default market
 # future and "yesterday" was in fact the session still running, so the panel
 # correctly counted two candidates where the test demanded one. Settings here
 # takes the default market, which is ASX.
-_SESSION_DAY = mc.trading_date("ASX")
+_SESSION_DAY = date(2026, 12, 11)
 _TODAY = _SESSION_DAY.isoformat()
 _YESTERDAY = (_SESSION_DAY - timedelta(days=1)).isoformat()
+
+
+@pytest.fixture(autouse=True)
+def fixed_trading_date(monkeypatch):
+    monkeypatch.setattr(mc, "trading_date", lambda market, now=None: _SESSION_DAY)
 
 
 def _write_decisions(tmp_path: Path, rows: list[tuple[str, str, str]]) -> None:

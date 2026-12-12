@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
 import pytest
 
@@ -81,7 +82,7 @@ async def test_a_flat_symbol_with_legs_is_quarantined(oms_factory):
 @pytest.mark.asyncio
 async def test_the_live_TNE_bracket_is_left_alone(oms_factory):
     broker = _Broker(
-        [_order(1, oca="OCA-1"), _order(2, oca="OCA-1")],
+        [_order(1, oca="OCA-1"), replace(_order(2, oca="OCA-1"), order_type="LMT")],
         [Position(symbol="TNE.AX", quantity=3051.0, avg_price=32.9783)],
     )
     oms = oms_factory(broker)
@@ -212,11 +213,12 @@ async def test_cancel_is_off_by_default(oms_factory):
 
 
 @pytest.mark.asyncio
-async def test_with_the_flag_on_a_flat_symbol_is_cancelled(oms_factory):
+async def test_flat_duplicate_stops_do_not_enter_the_automatic_cancel_path(oms_factory):
     broker = _Broker([_order(1), _order(2)], [])
     oms = oms_factory(broker, cancel_enabled=True)
     await oms.check_resting_orders()
-    assert broker.cancelled == ["1", "2"]
+    assert broker.cancelled == []
+    assert oms.duplicate_stop_alerts()[0].held_quantity is None
 
 
 @pytest.mark.asyncio
@@ -244,7 +246,7 @@ async def test_one_refused_cancel_does_not_abort_the_rest(oms_factory, caplog):
                 raise RuntimeError("Error 10147: order not found from this client")
             self.cancelled.append(order_id)
 
-    broker = _Stubborn([_order(1), _order(2), _order(3)], [])
+    broker = _Stubborn([replace(_order(order_id), order_type="LMT") for order_id in (1, 2, 3)], [])
     with caplog.at_level(logging.ERROR):
         await oms_factory(broker, cancel_enabled=True).check_resting_orders()
     assert broker.cancelled == ["2", "3"]
@@ -352,7 +354,7 @@ async def test_toctou_abandons_the_cancel_if_the_broker_is_no_longer_flat_at_the
     reports flat on the scan and non-flat on the immediate re-read must cancel
     nothing."""
     broker = _FlipBroker(
-        [_order(1), _order(2)],
+        [replace(_order(n), order_type="LMT") for n in (1, 2)],
         [Position(symbol="TNE.AX", quantity=0.0, avg_price=0.0)],
         [Position(symbol="TNE.AX", quantity=-3051.0, avg_price=30.69)],
     )
@@ -368,7 +370,7 @@ async def test_toctou_also_checks_this_apps_own_tracked_quantity(oms_factory, ca
     """The second, independent signal (Task 7b): even a broker that still
     reports flat at the re-read is not trusted alone - this app's own tracked
     fill count for the symbol must agree too."""
-    broker = _Broker([_order(1), _order(2)], [])
+    broker = _Broker([replace(_order(n), order_type="LMT") for n in (1, 2)], [])
     oms = oms_factory(broker, cancel_enabled=True)
     oms._filled_quantities["TNE.AX"] = -3051.0  # this app believes it just filled
 
@@ -453,7 +455,7 @@ async def test_a_flat_symbol_whose_entry_is_still_in_flight_is_not_an_orphan(oms
             # Left ungrouped they sum to 726 and the fixture stops resembling
             # the thing it is named after.
             _order(2, symbol="COH.AX", side="sell", qty=363.0, oca="qat-coh"),
-            _order(3, symbol="COH.AX", side="sell", qty=363.0, oca="qat-coh"),
+            replace(_order(3, symbol="COH.AX", qty=363.0, oca="qat-coh"), order_type="LMT"),
         ],
         [Position(symbol="COH.AX", quantity=0.0, avg_price=0.0)],
     )

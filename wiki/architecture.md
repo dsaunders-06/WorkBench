@@ -96,3 +96,10 @@ terms and human sign-off. [Watchdog design and scope](../docs/PROTECTION_WATCHDO
 - No look-ahead bias in signal or indicator calculations.
 - Explicit handling for missing bars (`NaN`), zero-volume bars, and market gaps.
 - All live execution logic must pass `pytest` unit tests and paper-trading validation first.
+## Duplicate protective stops
+
+The resting-order scan shows a persistent alert when more than one working sell stop exists for a symbol or its working stop quantity exceeds the known QAT holding. The position remains under the existing resting-order quarantine. Detection leaves the kill switch and broker orders alone. The open-order read has the configured broker timeout, and its failure is visible in QAT until the next successful read.
+
+In the Risk Console, the operator sees each stop's broker permanent ID, quantity, price and any known QAT origin. A unique covering stop whose identity matches a durable QAT leg is recommended. The operator chooses a specific retained stop and a specific cancellation, or records a decision to leave the stops in place. The alert contains no default decision.
+
+Before transmission QAT checks the selected stop against a fresh account-wide order book and a completed position request in the same session. It refuses a stale or partly filled choice, a missing or inadequately sized survivor, and any linked cancellation it cannot isolate. The single-stop action can be used while halted. It leaves the halt and quarantine in place. QAT checks broker cancellation evidence and confirms exactly one matching covering stop. If it cannot, it retains the alert, trips the switch and offers a read-only recheck. The append-only local journal records the shown orders, decision and evidence for each operator action, and restores pending alerts on restart.
