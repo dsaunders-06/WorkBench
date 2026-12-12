@@ -378,3 +378,43 @@ async def test_open_order_proof_uses_raw_fields_after_book_changes(tmp_path, cha
     with pytest.raises(SelectedStopRefused):
         await adapter.cancel_selected_orders((before[0],), before[1], adapter.open_order_session())
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [0.0, 3.0, None])
+async def test_terminal_snapshot_uses_wire_completion_fill_quantity(tmp_path, reported):
+    from ib_async import IB, Contract, Order, OrderState
+
+    from qat.config import Settings
+    from qat.domain.bus import EventBus
+
+    ib = IB()
+    adapter = IBAdapter(
+        ib,
+        EventBus(),
+        settings=Settings(_env_file=None, data_dir=str(tmp_path), ibkr_account_id="DUQ200898"),
+    )
+    order = Order(
+        permId=22,
+        clientId=1,
+        account="DUQ200898",
+        action="SELL",
+        orderType="STP",
+        totalQuantity=10,
+        auxPrice=90,
+    )
+    if reported is not None:
+        order.filledQuantity = reported
+
+    def reply(api_only):
+        future = ib.wrapper.startReq("completedOrders")
+        ib.wrapper.completedOrder(
+            Contract(conId=31, symbol="TNE"), order, OrderState(status="Cancelled")
+        )
+        ib.wrapper.completedOrdersEnd()
+        return future
+
+    ib.reqCompletedOrdersAsync = reply
+    rows = await adapter.completed_orders()
+    assert len(rows) == 1
+    assert rows[0].filled_quantity == reported

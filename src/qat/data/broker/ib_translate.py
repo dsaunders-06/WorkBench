@@ -8,6 +8,7 @@ objects requiring no network connection.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import UTC, date, datetime
 from uuid import UUID
@@ -16,6 +17,7 @@ from ib_async import AccountValue, Contract, Fill, Stock
 from ib_async import Position as IBPosition
 from ib_async.order import LimitOrder, MarketOrder, StopOrder, Trade
 from ib_async.order import Order as IBOrder
+from ib_async.util import UNSET_DOUBLE
 
 from qat.data.broker.adapter import (
     AccountSummary,
@@ -562,7 +564,20 @@ def from_ib_resting_stop(trade: Trade, market: str = "ASX") -> RestingStopOrder 
     )
 
 
-def from_ib_open_order(trade: Trade, market: str = "ASX") -> RestingOrder:
+def _known_wire_amount(value: object) -> float | None:
+    try:
+        amount = float(str(value))
+    except ValueError:
+        return None
+    return amount if math.isfinite(amount) and abs(amount) < UNSET_DOUBLE else None
+
+
+def from_ib_open_order(
+    trade: Trade,
+    market: str = "ASX",
+    *,
+    completed: bool = False,
+) -> RestingOrder:
     """One open IBKR order, translated and unjudged (M141, item 23).
 
     Returns a record for EVERY order, always. Compare `from_ib_resting_stop`,
@@ -575,13 +590,14 @@ def from_ib_open_order(trade: Trade, market: str = "ASX") -> RestingOrder:
     normalised to None here rather than at each reader.
     """
     order = trade.order
-    aux: float | None = None
-    if order.auxPrice:
-        aux = float(order.auxPrice)
-    limit: float | None = None
-    lmt_price = getattr(order, "lmtPrice", 0.0)
-    if lmt_price:
-        limit = float(lmt_price)
+    aux = _known_wire_amount(order.auxPrice) or None
+    limit = _known_wire_amount(getattr(order, "lmtPrice", None)) or None
+    raw_filled = (
+        getattr(order, "filledQuantity", None)
+        if completed
+        else getattr(trade.orderStatus, "filled", 0)
+    )
+    filled = _known_wire_amount(raw_filled)
     return RestingOrder(
         symbol=from_ibkr(trade.contract.symbol, market),
         order_id=str(order.permId or order.orderId),
@@ -606,7 +622,7 @@ def from_ib_open_order(trade: Trade, market: str = "ASX") -> RestingOrder:
         con_id=int(getattr(trade.contract, "conId", 0) or 0),
         tif=str(getattr(order, "tif", "") or ""),
         oca_type=int(getattr(order, "ocaType", 0) or 0),
-        filled_quantity=float(getattr(trade.orderStatus, "filled", 0) or 0),
+        filled_quantity=filled if filled is not None and filled >= 0 else None,
         parent_order_id=int(getattr(order, "parentId", 0) or 0),
     )
 

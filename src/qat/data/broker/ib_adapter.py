@@ -1190,7 +1190,11 @@ class IBAdapter:
         if status.status in working and raw_status not in working:
             status = replace(status, status=raw_status)
         row = replace(trade, order=order, contract=contract, orderStatus=status)
-        return from_ib_open_order(row, self.settings.market)
+        translated = from_ib_open_order(row, self.settings.market)
+        if translated.status in TERMINAL_STATUSES and translated.filled_quantity == 0:
+            # openOrder alone does not prove zero fills on a terminal order.
+            return replace(translated, filled_quantity=None)
+        return translated
 
     def _owns_open_order(self, trade: object) -> bool:
         """A visible order is ours only with a matching durable leg identity."""
@@ -1316,7 +1320,7 @@ class IBAdapter:
         self._require_open_order_sync(session=session)
         account = str(self.settings.ibkr_account_id or "")
         return [
-            from_ib_open_order(trade, self.settings.market)
+            from_ib_open_order(trade, self.settings.market, completed=True)
             for trade in trades
             if str(getattr(trade.order, "account", "") or "") == account
         ]

@@ -532,14 +532,28 @@ class DuplicateStopResolution:
         for attempt in range(3):
             orders = await broker.open_orders()
             evidence["orders"] = [asdict(order) for order in orders if order.symbol == symbol]
-            missing = {
-                perm_id for perm_id in ids if not any(order.perm_id == perm_id for order in orders)
+            observed = {
+                perm_id: [order for order in orders if order.perm_id == perm_id] for perm_id in ids
+            }
+            needs_completion = {
+                perm_id
+                for perm_id, matches in observed.items()
+                if not matches
+                or (
+                    len(matches) == 1
+                    and matches[0].status in _CANCELLED
+                    and matches[0].filled_quantity is None
+                )
             }
             reader = getattr(broker, "completed_orders", None)
-            completed: list[RestingOrder] = await reader() if missing and callable(reader) else []
+            completed: list[RestingOrder] = (
+                await reader() if needs_completion and callable(reader) else []
+            )
             terminals = [
-                _find(completed if perm_id in missing else orders, perm_id) for perm_id in ids
+                _find(completed if perm_id in needs_completion else orders, perm_id)
+                for perm_id in ids
             ]
+
             evidence["cancelled_orders"] = [
                 asdict(order) if order is not None else None for order in terminals
             ]

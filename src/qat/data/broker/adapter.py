@@ -261,7 +261,7 @@ class RestingOrder:
     # Raw broker time-in-force. An absent value is not proof of GTC.
     tif: str = ""
     oca_type: int = 0
-    filled_quantity: float = 0.0
+    filled_quantity: float | None = 0.0
     parent_order_id: int = 0
 
 

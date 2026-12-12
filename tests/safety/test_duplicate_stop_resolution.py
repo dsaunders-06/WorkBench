@@ -411,3 +411,35 @@ async def test_ambiguous_open_order_never_uses_completed_order_as_substitute(tmp
     assert "could not confirm" in result.lower()
     assert audit(tmp_path)[-1]["result"] == "uncertain"
     assert broker.sent == [22]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion", [None, 3, 0])
+async def test_terminal_without_zero_fill_proof_cannot_confirm_even_if_holding_matches(
+    tmp_path, completion
+):
+    oms, broker = make_oms(tmp_path)
+    alert = await alert_for(oms)
+    broker.complete_cancel = False
+
+    async def cancel(selected, retained, session):
+        broker.sent.extend(order.perm_id for order in selected)
+        for order in selected:
+            broker.orders.remove(order)
+            # The completed position still shows the old size, e.g. after an offsetting fill.
+            broker.orders.append(replace(order, status="Cancelled", filled_quantity=None))
+            broker.cancelled.append(replace(order, status="Cancelled", filled_quantity=completion))
+
+    broker.cancel_selected_orders = cancel
+    message = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_id=22, keep_perm_id=11
+    )
+    if completion == 0:
+        assert "confirmed" in message.lower()
+        assert audit(tmp_path)[-1]["result"] == "confirmed"
+        assert not oms.kill_switch.tripped
+    else:
+        assert "could not confirm" in message.lower()
+        assert audit(tmp_path)[-1]["result"] == "uncertain"
+        assert oms.kill_switch.tripped
+    assert broker.sent == [22]
