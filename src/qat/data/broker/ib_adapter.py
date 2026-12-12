@@ -2297,7 +2297,9 @@ class IBAdapter:
             if pending is not None and not pending.cancelled():
                 pending.exception()
             self._open_orders_request = asyncio.ensure_future(request())
-            orders = await self._call(asyncio.shield(self._open_orders_request), "reqAllOpenOrders")
+            orders: list[Any] = await self._call(
+                asyncio.shield(self._open_orders_request), "reqAllOpenOrders"
+            )
             self._require_open_order_sync()
             return orders
 
