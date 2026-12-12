@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -465,5 +466,40 @@ async def test_reconnect_invalidates_an_outstanding_open_order_snapshot():
         assert client.connect_calls == 2
         assert await adapter.open_orders() == []
         assert client.requests == 2
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True], ids=["before-first-cancel", "before-retry"])
+async def test_cancel_does_not_cross_broker_sessions(monkeypatch, retry):
+    client = FakeIBClient()
+    adapter = IBAdapter(
+        client,
+        EventBus(),
+        settings=Settings(_env_file=None, ibkr_account_id="DU_TEST"),
+        initial_backoff_seconds=0,
+    )
+    await adapter.connect()
+    stop = Order("BHP.AX", "sell", 10, "stop-id", order_type="stop", stop_price=50)
+    native = adapter._ib_orders[stop.order_id] = object()
+
+    async def known_order(_order_id):
+        if not retry:
+            await adapter._reconnect_with_backoff()
+        return stop
+
+    async def working(_group, _open_trades):
+        await adapter._reconnect_with_backoff()
+        return [SimpleNamespace(order=native)]
+
+    monkeypatch.setattr(adapter, "_known_order", known_order)
+    if retry:
+        monkeypatch.setattr(client, "openTrades", lambda: [], raising=False)
+        monkeypatch.setattr(adapter, "_legs_still_working", working)
+    try:
+        with pytest.raises(ConnectionError, match="session changed"):
+            await adapter.cancel_order(stop.order_id)
+        assert client.cancelled_orders == ([native] if retry else [])
     finally:
         await adapter.disconnect()

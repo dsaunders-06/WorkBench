@@ -83,6 +83,9 @@ Startup and reconnect leave the open-order stream to the adapter's
 account-wide request. Order actions and inventory reads stay blocked while
 the connection is synchronizing and after failed synchronization. A fresh
 connection fences off callbacks from the old transport.
+A02 exit release and captured-stop recovery keep their order inventory
+and position checks within the same broker session. A reconnect during
+preflight forces a fresh read before any order may be sent.
 The approved in-place GTC renewal path continues to require exact broker
 terms and human sign-off. [Watchdog design and scope](../docs/PROTECTION_WATCHDOG.md)
 

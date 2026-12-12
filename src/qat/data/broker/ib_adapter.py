@@ -279,6 +279,7 @@ class IBAdapter:
         self._execution_position_request: asyncio.Future[list[IBPosition]] | None = None
         self._open_orders_request: asyncio.Future[list[Any]] | None = None
         self._open_orders_sync_blocked = False
+        self._open_order_session_id = 0
         self._orders: dict[str, Order] = {}
         # symbol -> contract carrying IBKR's conId. See `_qualified_contract`.
         self._qualified_contracts: dict[str, object] = {}
@@ -457,7 +458,7 @@ class IBAdapter:
         waiting will not fix, and the original exception is raised so the
         operator sees the real reason rather than a timeout.
         """
-        self._open_orders_sync_blocked = True
+        self._invalidate_open_order_sync()
         if (
             self.settings.market == "ASX"
             and not self.read_only
@@ -587,7 +588,7 @@ class IBAdapter:
 
     async def _connect_session(self) -> None:
         async with self._open_orders_gate():
-            self._open_orders_sync_blocked = True
+            self._invalidate_open_order_sync()
             if self.ib_client.isConnected():
                 self.ib_client.disconnect()
             self._discard_snapshot_requests()
@@ -607,7 +608,7 @@ class IBAdapter:
                 raise
 
     async def disconnect(self) -> None:
-        self._open_orders_sync_blocked = True
+        self._invalidate_open_order_sync()
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
@@ -640,7 +641,7 @@ class IBAdapter:
         return True
 
     async def _reconnect_with_backoff(self) -> None:
-        self._open_orders_sync_blocked = True
+        self._invalidate_open_order_sync()
         for attempt in range(self.max_reconnect_attempts):
             delay = min(self.max_backoff_seconds, self.initial_backoff_seconds * (2**attempt))
             await asyncio.sleep(delay)
@@ -675,9 +676,19 @@ class IBAdapter:
             )
         )
 
-    def _require_open_order_sync(self) -> None:
+    def open_order_session(self) -> int:
+        session: int = getattr(self, "_open_order_session_id", 0)
+        return session
+
+    def _invalidate_open_order_sync(self) -> None:
+        self._open_orders_sync_blocked = True
+        self._open_order_session_id += 1
+
+    def _require_open_order_sync(self, *, session: int | None = None) -> None:
         if getattr(self, "_open_orders_sync_blocked", False):
             raise ConnectionError("IBKR open orders unavailable until synchronization completes")
+        if session is not None and self.open_order_session() != session:
+            raise ConnectionError("IBKR open-order session changed before cancellation")
 
     def _check_not_read_only(self) -> None:
         if self.read_only:
@@ -1777,8 +1788,9 @@ class IBAdapter:
         longer exists is worth one extra read.
         """
         self._check_not_read_only()
+        session = self.open_order_session()
         order = await self._known_order(order_id)
-        self._require_open_order_sync()
+        self._require_open_order_sync(session=session)
         ib_order = self._ib_orders.get(order_id)
         group = self._ib_groups.get(order_id) or ([ib_order] if ib_order is not None else [])
         if not group:
@@ -1810,7 +1822,7 @@ class IBAdapter:
                     getattr(trade.order, "orderId", "?"),
                     getattr(getattr(trade, "orderStatus", None), "status", "?"),
                 )
-                self._require_open_order_sync()
+                self._require_open_order_sync(session=session)
                 self.ib_client.cancelOrder(trade.order)
 
         # ⚠️ OPTIMISTIC - no broker confirmation yet, only that `cancelOrder`

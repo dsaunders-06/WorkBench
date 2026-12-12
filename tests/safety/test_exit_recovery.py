@@ -1315,3 +1315,97 @@ async def test_a02_client_startup_sync_cannot_trigger_duplicate_stop(
         assert client.requests == 1
     finally:
         await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_recovery_rechecks_inventory_if_reconnect_crosses_final_holding_read(
+    tmp_path, monkeypatch
+):
+    broker = ExitBroker()
+    original_stop = broker.legs[0]
+    broker.legs = []
+
+    class SessionClient:
+        def __init__(self):
+            self.connected = False
+            self.reads = 0
+
+        async def connectAsync(self, *_args, **_kwargs):
+            self.connected = True
+
+        def isConnected(self):
+            return self.connected
+
+        def managedAccounts(self):
+            return ["DU_TEST"]
+
+        def disconnect(self):
+            self.connected = False
+
+        async def reqAllOpenOrdersAsync(self):
+            self.reads += 1
+            return list(broker.legs)
+
+    client = SessionClient()
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), ibkr_account_id="DU_TEST")
+    adapter = IBAdapter(client, EventBus(), settings=settings, initial_backoff_seconds=0)
+    monkeypatch.setattr(broker, "open_orders", adapter._all_open_orders)
+    monkeypatch.setattr(broker, "open_order_session", adapter.open_order_session, raising=False)
+    read_positions = broker.positions
+
+    async def positions():
+        if client.reads == 2 and not broker.legs:
+            await adapter._reconnect_with_backoff()
+            broker.legs = [original_stop]
+        return await read_positions()
+
+    monkeypatch.setattr(broker, "positions", positions)
+    oms = make_oms(broker, tmp_path)
+    latch_execution_hold(oms)
+    store = oms._exit_recovery
+    assert store is not None
+    store.put(ExitRecovery("AAA", 100, 90))
+    await adapter.connect()
+    try:
+        await oms.recover_exit_protection()
+        assert broker.sent == []
+        assert store.plans["AAA"].stage == "prepared"
+
+        await oms.recover_exit_protection()
+        assert "AAA" not in store.plans
+        assert broker.legs == [original_stop]
+        assert broker.sent == []
+        assert oms.kill_switch.tripped
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_cancel", [False, True], ids=["before-cancel", "before-exit"])
+async def test_exit_will_not_use_protection_evidence_from_before_reconnect(
+    tmp_path, monkeypatch, after_cancel
+):
+    broker = ExitBroker()
+    original = broker.legs[0]
+    oms = make_oms(broker, tmp_path)
+    exit_order = await oms.submit_exit_order("AAA", 100, 100)
+    session = 0
+    read_positions = broker.positions
+
+    async def positions():
+        nonlocal session
+        if session == 0 and (not after_cancel or broker.cancelled == ["target", "stop"]):
+            session = 1
+            if after_cancel:
+                broker.legs = [original]
+        return await read_positions()
+
+    monkeypatch.setattr(broker, "positions", positions)
+    monkeypatch.setattr(broker, "open_order_session", lambda: session, raising=False)
+    result = await oms.sign_off(exit_order.order_id, "operator")
+
+    assert result.status == "rejected"
+    assert session == 1
+    assert broker.sent == []
+    assert broker.cancelled == (["target", "stop"] if after_cancel else [])
+    assert original in broker.legs

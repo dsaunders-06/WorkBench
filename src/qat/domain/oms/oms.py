@@ -195,6 +195,10 @@ _STOP_LEVEL_TOLERANCE = 1e-4
 _ANNOUNCED_PRICE_TOLERANCE = 1e-4
 
 
+class _OpenOrderSessionChanged(ConnectionError):
+    """A preflight snapshot became invalid before transmission."""
+
+
 class OMS:
     def __init__(
         self,
@@ -714,6 +718,7 @@ class OMS:
                 return "cancelled"
             return "unknown"
 
+        session = self._open_order_session()
         try:
             working = [o for o in await source() if o.status not in TERMINAL_STATUSES]
             mine = [o for o in working if o.symbol == symbol]
@@ -724,6 +729,7 @@ class OMS:
                 logger.error("Exit on %s refused: unresolved protection recovery", symbol)
                 return False
             held = await self._broker_quantity(symbol)
+            self._require_open_order_session(session)
             if not mine:
                 if (
                     held is None
@@ -823,6 +829,7 @@ class OMS:
                         attempt, cancelled=(*attempt.cancelled, leg_identity)
                     )
                     continue
+                self._require_open_order_session(session)
                 attempt = self._exit_attempts[order_id]
                 self._exit_attempts[order_id] = replace(
                     attempt, issued=(*attempt.issued, leg_identity)
@@ -866,6 +873,7 @@ class OMS:
                     return False
             if any(o.symbol == symbol for o in remaining):
                 return False
+            self._require_open_order_session(session)
             logger.info(
                 "Protective legs released for %s (%s); recovery intent saved", symbol, reason
             )
@@ -1224,6 +1232,7 @@ class OMS:
                 f"uncertain exit/protection transmission for {symbol}; broker review required"
             )
             return
+        session = self._open_order_session()
         try:
             account_orders = await self.broker.open_orders()
             if plan.other_orders_present and not account_orders:
@@ -1234,6 +1243,7 @@ class OMS:
                 if o.symbol == symbol and o.status not in TERMINAL_STATUSES
             ]
             held = await self._broker_quantity(symbol)
+            self._require_open_order_session(session)
             if (
                 held is None
                 or not math.isfinite(held)
@@ -1296,6 +1306,12 @@ class OMS:
                         else "exit-protection-recovery"
                     ),
                 )
+            except _OpenOrderSessionChanged as exc:
+                # The session check refused before a broker submission.
+                store.put(plan)
+                protective.status = "rejected"
+                self._record(protective, "rejected", str(exc))
+                raise
             finally:
                 self._recovery_order_ids.discard(recovery_id)
             if placed.status not in {"transmitted", "filled"}:
@@ -1738,7 +1754,10 @@ class OMS:
         # one than selling shares that are not there - and refusing it would
         # leave the position with no protection at all.
         if order.is_protective_stop:
+            protection_session = self._open_order_session()
             held = await self._broker_quantity(order.symbol)
+            if recovering:
+                self._require_open_order_session(protection_session)
             if held is None:
                 # Fails CLOSED, and `None` is not zero: `_broker_quantity`
                 # keeps that distinction precisely so this branch can.
@@ -1797,6 +1816,8 @@ class OMS:
                         busy = bool(visible)
                 except Exception:
                     busy = True  # unreadable is not an empty book
+                if recovering:
+                    self._require_open_order_session(protection_session)
                 if not recovering or busy:
                     order.status = "rejected"
                     self._record(
@@ -1804,6 +1825,7 @@ class OMS:
                     )
                     return order
                 held = await self._broker_quantity(order.symbol)
+                self._require_open_order_session(protection_session)
                 store = self._exit_recovery
                 plan = store.plans.get(order.symbol) if store is not None else None
                 if (
@@ -1902,6 +1924,7 @@ class OMS:
                 return order
 
         if order_id in self._exits_requiring_release:
+            release_session = self._open_order_session()
             released = await self._release_protective_legs(
                 order.symbol,
                 order.quantity,
@@ -1945,6 +1968,7 @@ class OMS:
                 or not math.isfinite(held)
                 or held + _POSITION_EPSILON < order.quantity
                 or self.kill_switch.tripped
+                or self._open_order_session() != release_session
             ):
                 order.status = "rejected"
                 self._record(
@@ -2903,6 +2927,15 @@ class OMS:
         if not callable(reader):
             raise RuntimeError("Cannot verify the IBKR position baseline")
         return [pos for pos in await reader() if pos.qat_holding]
+
+    def _open_order_session(self) -> int | None:
+        reader = getattr(self.broker, "open_order_session", None)
+        session: int | None = reader() if callable(reader) else None
+        return session
+
+    def _require_open_order_session(self, session: int | None) -> None:
+        if self._open_order_session() != session:
+            raise _OpenOrderSessionChanged("Broker session changed during open-order preflight")
 
     async def _broker_quantity(self, symbol: str) -> float | None:
         """What the broker says is held, or None if it cannot be asked.
