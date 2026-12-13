@@ -486,3 +486,57 @@ async def test_keeper_evidence_uses_linkage_from_the_fresh_wire_callback(tmp_pat
     assert rows[0].orderStatus.remaining == 20
     assert cached.ocaGroup == ""
     assert wrapper.openOrder is original
+
+
+@pytest.mark.asyncio
+async def test_keeper_rechecks_wire_terms_after_completed_orders_before_cancelling(
+    tmp_path, monkeypatch
+):
+    from copy import copy
+    from types import SimpleNamespace
+
+    from ib_async import OrderStatus, StopOrder, Trade
+
+    from scripts import a02_paper_order_evidence as script
+
+    fixture = script.PaperOrders(lambda *_args: None, tmp_path)
+    original = StopOrder(
+        "SELL",
+        20,
+        35,
+        account=script.ACCOUNT,
+        tif="DAY",
+        orderRef="keeper",
+        clientId=script.CONTROLLER,
+        orderId=8,
+        permId=81,
+    )
+    observed = copy(original)
+    fixture.keeper_order = original
+    fixture.keeper_id = 81
+    fixture.keeper_price = 35
+
+    async def get_completed(_api_only):
+        observed.ocaGroup = "linked-during-terminal-read"
+        return []
+
+    async def fresh_orders(_client):
+        return [
+            Trade(fixture.contract, copy(observed), OrderStatus(status="Submitted", remaining=20))
+        ]
+
+    fixture.client = SimpleNamespace(
+        isConnected=lambda: True,
+        managedAccounts=lambda: [script.ACCOUNT],
+        client=SimpleNamespace(clientId=script.CONTROLLER),
+        wrapper=SimpleNamespace(_futures={}),
+        reqCompletedOrdersAsync=get_completed,
+        cancelOrder=lambda _order: pytest.fail("cancel sent after keeper linkage changed"),
+    )
+    monkeypatch.setattr(fixture, "_fresh_open_orders", fresh_orders)
+    assert not await fixture._cancel_fixture_order(
+        fixture.client,
+        script.CONTROLLER,
+        original,
+        permit=lambda row: fixture._keeper_remaining_size(row) is not None,
+    )

@@ -423,10 +423,12 @@ class PaperOrders:
         self, client: IB, owner: int, order: Order
     ) -> tuple[Trade | None, Trade | None]:
         await self._ensure_connected(client, owner)
-        working = await self._fresh_open_orders(client)
         if "completedOrders" in client.wrapper._futures:
             raise ValueError("An earlier fixture completed-order request is still pending.")
         completed = await asyncio.wait_for(asyncio.shield(client.reqCompletedOrdersAsync(False)), 4)
+        # Read current wire terms last. Do not await another request between
+        # validating the current order and sending an authorized cancellation.
+        working = await self._fresh_open_orders(client)
         self.require_account(client)
         matches = [row for row in working if self._is_issued_trade(row, owner, order)]
         terminals = [
