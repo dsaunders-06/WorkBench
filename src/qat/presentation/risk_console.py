@@ -489,13 +489,19 @@ class RiskConsoleScreen(QWidget):
                 if proof.weaker_attribution
                 else ""
             )
+            coverage = f"Gateway execution day {proof.gateway_day} (Sydney).\n"
+            if proof.flex_coverage is not None:
+                begin, end = proof.flex_coverage
+                coverage += (
+                    f"Activity Flex from {begin.isoformat()} to {end.isoformat()} (exclusive).\n"
+                )
             answer = QMessageBox.question(
                 self,
                 f"Clear {plan.symbol} exit recovery?",
                 f"{proof.account} · contract {proof.con_id} · "
                 f"{plan.quantity:g} shares closed. No working order.\n"
                 f"{attribution}Window begins {proof.window_start} ({proof.window_source}).\n"
-                f"Evidence from {proof.source}\n{fills}\n\n"
+                f"{coverage}Evidence from {proof.source}\n{fills}\n\n"
                 "QAT will remove this recovery plan and keep the kill switch as it is.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,

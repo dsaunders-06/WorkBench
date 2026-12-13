@@ -8,12 +8,15 @@ import math
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from qat.data.broker.adapter import BrokerAdapter, Position, RestingOrder
 from qat.domain.decision_journal import JOURNAL_FILENAME, DecisionJournal
 from qat.domain.oms.exit_recovery import ExitRecovery, ExitRecoveryStore
 from qat.domain.oms.resting_orders import TERMINAL_STATUSES
+
+SYDNEY = ZoneInfo("Australia/Sydney")
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +28,14 @@ class ClosingExecution:
     side: str
     quantity: float
     executed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FlexExecutionHistory:
+    # Inclusive start and exclusive end of the statement's dated interval.
+    covered_from: datetime
+    covered_until: datetime
+    executions: tuple[ClosingExecution, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +51,8 @@ class ClosedExitProof:
     window_start: str
     window_source: str
     weaker_attribution: bool
+    gateway_day: date
+    flex_coverage: tuple[datetime, datetime] | None
 
 
 class ClosedRecoveryReview:
@@ -48,7 +61,7 @@ class ClosedRecoveryReview:
         broker: BrokerAdapter,
         store: ExitRecoveryStore,
         *,
-        flex: Callable[[ExitRecovery, datetime], Awaitable[list[ClosingExecution]]],
+        flex: Callable[[ExitRecovery, datetime], Awaitable[FlexExecutionHistory]],
         clock: Callable[[], datetime],
         timeout: float = 60.0,
     ) -> None:
@@ -155,6 +168,76 @@ class ClosedRecoveryReview:
             return min(candidates)
         return self.store.legacy_snapshot_time(), "exit_recovery.json snapshot last-write time"
 
+    @staticmethod
+    def _receipt_terms(row: ClosingExecution) -> tuple[str, str, float, datetime, str, int]:
+        if row.executed_at.utcoffset() is None:
+            raise ValueError("An execution has no verified timezone.")
+        return (
+            row.execution_id,
+            row.side,
+            row.quantity,
+            row.executed_at.astimezone(UTC),
+            row.account,
+            row.con_id,
+        )
+
+    def _review_time(self, gateway_day: date) -> datetime:
+        now = self.clock()
+        if now.utcoffset() is None or now.astimezone(SYDNEY).date() != gateway_day:
+            raise ValueError("The Sydney execution day changed during recovery review.")
+        return now
+
+    async def _gateway_receipts(
+        self,
+        plan: ExitRecovery,
+        read: Callable[[ExitRecovery, datetime], Awaitable[list[ClosingExecution]]],
+        day_start: datetime,
+        since: datetime,
+    ) -> list[ClosingExecution]:
+        rows = await read(plan, max(day_start, since))
+        if any(row.executed_at.utcoffset() is None for row in rows):
+            raise ValueError("A Gateway execution has no verified timezone.")
+        return [row for row in rows if row.executed_at >= day_start]
+
+    async def _archive(
+        self, plan: ExitRecovery, since: datetime, day_start: datetime, now: datetime
+    ) -> FlexExecutionHistory:
+        historical = since < day_start
+        days = (
+            f"{since.astimezone(SYDNEY).date()} through " f"{day_start.date() - timedelta(days=1)}"
+        )
+        try:
+            history = await self.flex(plan, now)
+        except ValueError as exc:
+            if historical:
+                raise ValueError(
+                    f"Activity Flex could not cover the earlier Sydney dates {days}. {exc}"
+                ) from exc
+            raise ValueError(
+                f"No matching Flex execution is available for this Sydney day. {exc}"
+            ) from exc
+        if (
+            not isinstance(history, FlexExecutionHistory)
+            or history.covered_from.utcoffset() is None
+            or history.covered_until.utcoffset() is None
+            or not history.covered_from < history.covered_until <= now
+        ):
+            raise ValueError("Activity Flex did not provide a dated statement interval.")
+        if historical and not (
+            history.covered_from <= since and history.covered_until >= day_start
+        ):
+            raise ValueError(f"Activity Flex does not cover the earlier Sydney dates {days}.")
+        if any(
+            row.executed_at.utcoffset() is None
+            or not history.covered_from <= row.executed_at < history.covered_until
+            or (row.account, row.con_id) != (plan.capture_account, plan.capture_con_id)
+            for row in history.executions
+        ):
+            raise ValueError(
+                "A Flex execution falls outside its verified account, contract or dates."
+            )
+        return history
+
     async def collect(self, symbol: str) -> ClosedExitProof:
         plan = self.store.plans.get(symbol)
         if plan is None:
@@ -165,12 +248,15 @@ class ClosedRecoveryReview:
         now = self.clock()
         if since.utcoffset() is None or now.utcoffset() is None or since > now:
             raise ValueError("The plan's capture time cannot be verified.")
+        gateway_day = now.astimezone(SYDNEY).date()
+        day_start = datetime.combine(gateway_day, time.min, SYDNEY)
         session_read = getattr(self.broker, "open_order_session", None)
         completed_read = getattr(self.broker, "completed_orders", None)
         execution_read = getattr(self.broker, "closing_executions", None)
         session = session_read() if callable(session_read) else None
         if (
             not isinstance(session, int)
+            or not callable(session_read)
             or not callable(completed_read)
             or not callable(execution_read)
         ):
@@ -200,19 +286,46 @@ class ClosedRecoveryReview:
                 )
             await self._verify_book(plan, session)
             completed: list[RestingOrder] = await completed_read()
-            recent: list[ClosingExecution] = await execution_read(plan)
-            fills = self._closing_fills(plan, recent, since, now)
-            current_quantity = sum(row.quantity for row in fills)
+            recent = await self._gateway_receipts(plan, execution_read, day_start, since)
+            current_fills = self._closing_fills(plan, recent, since, self._review_time(gateway_day))
+            current_quantity = sum(row.quantity for row in current_fills)
             if current_quantity > plan.quantity + 1e-6:
                 raise ValueError("Attributed closing fills exceed the captured position.")
             terminal_ids = {row.perm_id for row in completed}
-            history = current_quantity < plan.quantity - 1e-6 or any(
-                fill.perm_id <= 0 or fill.perm_id not in terminal_ids for fill in fills
+            needs_flex = since < day_start or any(
+                fill.perm_id <= 0 or fill.perm_id not in terminal_ids for fill in current_fills
             )
-            archived: list[ClosingExecution] = []
-            if history:
-                archived = await self.flex(plan, now)
-                fills = self._closing_fills(plan, [*archived, *recent], since, now)
+            archived = await self._archive(plan, since, day_start, now) if needs_flex else None
+
+            # Read executions again after the archive request. A completed
+            # same-session book check must still be the last broker read.
+            recent = await self._gateway_receipts(plan, execution_read, day_start, since)
+            checked_at = self._review_time(gateway_day)
+            if session_read() != session:
+                raise ValueError("The open-order session changed during the recovery review.")
+            current_fills = self._closing_fills(plan, recent, since, checked_at)
+            archive_rows = archived.executions if archived is not None else ()
+            matched_flex = {self._receipt_terms(row) for row in archive_rows}
+            if any(
+                row.perm_id <= 0 and self._receipt_terms(row) not in matched_flex
+                for row in current_fills
+            ):
+                raise ValueError(
+                    "A closing fill without a permanent order ID lacks a matching Flex execution."
+                )
+            gateway_terms = {self._receipt_terms(row) for row in current_fills}
+            if any(
+                row.executed_at >= day_start
+                and since < row.executed_at <= checked_at
+                and self._receipt_terms(row) not in gateway_terms
+                for row in archive_rows
+            ):
+                raise ValueError(
+                    "Flex and Gateway disagree on an execution in the current Sydney day."
+                )
+
+            earlier = [row for row in archive_rows if row.executed_at < day_start]
+            fills = self._closing_fills(plan, [*earlier, *current_fills], since, checked_at)
             if not math.isclose(
                 sum(row.quantity for row in fills),
                 plan.quantity,
@@ -220,21 +333,20 @@ class ClosedRecoveryReview:
                 abs_tol=1e-6,
             ):
                 raise ValueError("Attributed closing fills do not equal the captured position.")
-            archived_ids = {row.execution_id for row in archived}
+
             by_perm: dict[int, float] = {}
             for fill in fills:
                 if fill.perm_id > 0:
                     by_perm[fill.perm_id] = by_perm.get(fill.perm_id, 0.0) + fill.quantity
-                elif not history:
-                    raise ValueError("The execution lacks its broker permanent order identifier.")
+
             relevant: list[RestingOrder] = []
             for perm_id, quantity in by_perm.items():
                 terminal = [row for row in completed if row.perm_id == perm_id]
-                if not terminal and history:
+                if not terminal and archived is not None:
                     # Old completed orders can be beyond TWS retention. Only
                     # account-scoped Flex history can supply that old execution.
                     if all(
-                        fill.execution_id in archived_ids
+                        self._receipt_terms(fill) in matched_flex
                         for fill in fills
                         if fill.perm_id == perm_id
                     ):
@@ -259,6 +371,7 @@ class ClosedRecoveryReview:
                     )
                 relevant.append(terminal[0])
             seen = await self._verify_book(plan, session)
+            self._review_time(gateway_day)
         if self.store.plans.get(symbol) != stored:
             raise ValueError("The saved plan changed during the recovery review.")
         return ClosedExitProof(
@@ -267,12 +380,14 @@ class ClosedRecoveryReview:
             seen,
             tuple(sorted(relevant, key=lambda row: row.perm_id)),
             fills,
-            "Flex and TWS API" if history else "TWS API",
+            "Flex and TWS API" if archived is not None else "TWS API",
             plan.capture_account,
             plan.capture_con_id,
             since.isoformat(),
             window_source,
             weaker,
+            gateway_day,
+            (archived.covered_from, archived.covered_until) if archived is not None else None,
         )
 
     def _append(self, operator: str, proof: ClosedExitProof, result: str) -> None:

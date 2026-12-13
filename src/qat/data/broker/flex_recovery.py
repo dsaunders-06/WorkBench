@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, time, timedelta
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlencode
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from qat.domain.oms.closed_recovery import ClosingExecution
+from qat.domain.oms.closed_recovery import SYDNEY, ClosingExecution, FlexExecutionHistory
 from qat.domain.oms.exit_recovery import ExitRecovery
 from qat.security import get_secret, set_secret
 
@@ -85,16 +85,24 @@ def _document(endpoint: str, token: str, params: dict[str, str]) -> ElementTree.
         connection.close()
 
 
-async def closing_flex_executions(plan: ExitRecovery, now: datetime) -> list[ClosingExecution]:
+async def closing_flex_executions(plan: ExitRecovery, now: datetime) -> FlexExecutionHistory:
     return await asyncio.to_thread(_request, plan, now)
 
 
-def _request(plan: ExitRecovery, now: datetime) -> list[ClosingExecution]:
+def _request(plan: ExitRecovery, now: datetime) -> FlexExecutionHistory:
     config = load_flex_configuration()
     config.validate()
     timezone = ZoneInfo(config.timezone)
     since = datetime.fromisoformat(plan.captured_at)
-    day_from, day_to = since.astimezone(timezone).date(), now.astimezone(timezone).date()
+    day_from = since.astimezone(timezone).date()
+    sydney_midnight = datetime.combine(now.astimezone(SYDNEY).date(), time.min, SYDNEY)
+    last_prior_sydney_day = (
+        (sydney_midnight - timedelta(microseconds=1)).astimezone(timezone).date()
+    )
+    latest_activity_date = now.astimezone(timezone).date() - timedelta(days=1)
+    day_to = min(last_prior_sydney_day, latest_activity_date)
+    if day_from > day_to:
+        raise ValueError("The plan starts after the last usable Activity Flex reporting date.")
     report = _report(config, fd=day_from.strftime("%Y%m%d"), td=day_to.strftime("%Y%m%d"))
     return _executions(report, plan, timezone, day_from.isoformat(), day_to.isoformat())
 
@@ -135,12 +143,19 @@ def _executions(
     timezone: ZoneInfo,
     start: str,
     end: str,
-) -> list[ClosingExecution]:
+) -> FlexExecutionHistory:
     statement = _account_statement(report, plan.capture_account)
-    start_day = datetime.strptime(statement.get("fromDate", ""), "%Y%m%d").date().isoformat()
-    end_day = datetime.strptime(statement.get("toDate", ""), "%Y%m%d").date().isoformat()
-    if start_day > start or end_day < end:
-        raise ValueError("IBKR Flex report does not cover the requested plan history.")
+    try:
+        start_day = datetime.strptime(statement.get("fromDate", ""), "%Y%m%d").date()
+        end_day = datetime.strptime(statement.get("toDate", ""), "%Y%m%d").date()
+        first = datetime.combine(start_day, time.min, timezone).astimezone(UTC)
+        after = datetime.combine(end_day + timedelta(days=1), time.min, timezone).astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise ValueError("IBKR Flex did not return valid statement dates.") from None
+    if start_day.isoformat() > start or end_day.isoformat() < end:
+        raise ValueError(
+            f"IBKR Flex report does not cover the requested plan history {start} through {end}."
+        )
     trades = statement.find("Trades")
     if trades is None:
         raise ValueError("The configured IBKR Flex template does not include detailed trades.")
@@ -167,4 +182,4 @@ def _executions(
                 executed_at=stamp.replace(tzinfo=timezone),
             )
         )
-    return records
+    return FlexExecutionHistory(first, after, tuple(records))
