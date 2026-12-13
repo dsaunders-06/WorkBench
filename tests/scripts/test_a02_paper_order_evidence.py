@@ -129,7 +129,11 @@ async def test_failure_cleans_fixture_orders_through_their_owners(
     def owner(client_id):
         def place(contract, order):
             order.permId = order.orderId + client_id * 100
-            trade = Trade(contract, order, OrderStatus(status="Submitted", filled=0))
+            trade = Trade(
+                contract,
+                order,
+                OrderStatus(status="Submitted", filled=0, remaining=order.totalQuantity),
+            )
             active[order.permId] = trade
             return trade
 
@@ -261,8 +265,10 @@ async def test_close_requires_the_ds_decision_for_the_displayed_keeper(
     await fixture.offer_close(20, 81)
     assert any(name == "close-decision" for name, _ in rows)
     if decision == "CLOSE 81":
+        from unittest.mock import ANY
+
         fixture._cancel_fixture_order.assert_awaited_once_with(
-            fixture.client, script.CONTROLLER, fixture.keeper_order
+            fixture.client, script.CONTROLLER, fixture.keeper_order, permit=ANY
         )
         assert sent == [("SELL", 20)]
     else:
@@ -295,3 +301,132 @@ async def test_parentless_oca_orders_transmit_independently(tmp_path, monkeypatc
     assert [order.orderType for order in sent] == ["STP", "LMT"]
     assert all(order.transmit and not order.parentId for order in sent)
     assert sent[0].ocaGroup and sent[0].ocaGroup == sent[1].ocaGroup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "holding", "reported_price", "filled", "cancel", "covered"),
+    [
+        ("read failure", 20, 35.0, 0, False, False),
+        ("tick rounding", 20, 35.0, 0, False, True),
+        ("changed price", 20, 35.01, 0, False, False),
+        ("partial fill", 15, 35.0, 5, False, False),
+        ("oversized", 10, 35.0, 5, True, False),
+        ("zero", 0, 35.0, 0, True, False),
+        ("zero with read failure", 0, 35.0, 0, False, False),
+        ("omitted holding", None, 35.0, 0, False, False),
+        ("missing remaining quantity", 20, 35.0, 0, False, False),
+        ("pre-cancel read failure", 10, 35.0, 0, False, False),
+    ],
+)
+async def test_linked_finish_uses_verified_keeper_and_remaining_size(
+    tmp_path, monkeypatch, case, holding, reported_price, filled, cancel, covered
+):
+    from ib_async import OrderStatus, StopOrder, Trade
+
+    from scripts import a02_paper_order_evidence as script
+
+    journal = {}
+    fixture = script.PaperOrders(journal.__setitem__, tmp_path)
+    approved_price = 34.999 if case == "tick rounding" else 35.0
+    original = StopOrder(
+        "SELL",
+        20,
+        approved_price,
+        account=script.ACCOUNT,
+        orderId=8,
+        permId=81,
+        clientId=script.CONTROLLER,
+        orderRef="keeper",
+    )
+    observed = StopOrder(
+        "SELL",
+        20,
+        reported_price,
+        account=script.ACCOUNT,
+        orderId=8,
+        permId=81,
+        clientId=script.CONTROLLER,
+        orderRef="keeper",
+    )
+    working = Trade(
+        fixture.contract,
+        observed,
+        OrderStatus(
+            status="Submitted",
+            filled=filled,
+            remaining=0 if case == "missing remaining quantity" else 20 - filled,
+        ),
+    )
+    fixture.keeper_id = 81
+    fixture.keeper_price = approved_price
+    fixture.keeper_order = original
+    fixture.issued.append((fixture.client, script.CONTROLLER, original))
+
+    async def order_evidence(*_args):
+        if case in {"read failure", "zero with read failure"}:
+            raise TimeoutError("keeper read timed out")
+        return working, None
+
+    fixture._ensure_connected = AsyncMock()
+
+    async def read_book(label):
+        if label == "before-keeper-cleanup" and case == "pre-cancel read failure":
+            raise TimeoutError("late holding read failed")
+        return {
+            "positions_callbacks": (
+                [] if holding is None else [{"account": script.ACCOUNT, "quantity": holding}]
+            ),
+            "orders": [{"perm_id": 81}],
+        }
+
+    fixture._read = AsyncMock(side_effect=read_book)
+    monkeypatch.setattr(fixture, "_order_evidence", order_evidence)
+    cancel_keeper = AsyncMock(return_value=True)
+    monkeypatch.setattr(fixture, "_cancel_fixture_order", cancel_keeper)
+    offer = AsyncMock()
+    monkeypatch.setattr(fixture, "offer_close", offer)
+
+    await fixture.finish(linked=True)
+
+    assert cancel_keeper.await_count == int(cancel)
+    if holding:
+        offer.assert_awaited_once_with(holding, 81 if covered else 0)
+    else:
+        offer.assert_not_awaited()
+    assert journal["protection-at-close"]["possibly_unprotected"] == (
+        holding is None or (holding > 0 and not covered and not cancel)
+    )
+
+
+@pytest.mark.asyncio
+async def test_close_cannot_sell_when_unverified_keeper_is_merely_absent(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from ib_async import StopOrder
+
+    from scripts import a02_paper_order_evidence as script
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 14, 14, tzinfo=tz)
+
+    fixture = script.PaperOrders(lambda *_args: None, tmp_path)
+    fixture.keeper_order = StopOrder("SELL", 20, 35, orderId=8, permId=81)
+    monkeypatch.setattr(script, "datetime", Clock)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "CLOSE 20")
+    fixture._read = AsyncMock(
+        return_value={
+            "positions_callbacks": [{"account": script.ACCOUNT, "quantity": 20}],
+            "orders": [],
+        }
+    )
+    fixture._order_evidence = AsyncMock(return_value=(None, None))
+
+    def place(*_args, **_kwargs):
+        pytest.fail("market sale sent without terminal keeper evidence")
+
+    monkeypatch.setattr(fixture, "_place", place)
+    with pytest.raises(ValueError, match="keeper could not be verified terminal"):
+        await fixture.offer_close(20, 0)

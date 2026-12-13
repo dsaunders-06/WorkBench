@@ -25,6 +25,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from qat.application_lock import ApplicationLock  # noqa: E402
 from qat.config import Settings  # noqa: E402
 from qat.data.broker.ib_adapter import IBAdapter  # noqa: E402
+from qat.data.broker.ticks import round_to_tick  # noqa: E402
 from qat.domain.bus import EventBus  # noqa: E402
 from qat.domain.market_calendar import session_for  # noqa: E402
 from qat.domain.oms.oms import OMS  # noqa: E402
@@ -387,11 +388,22 @@ class PaperOrders:
             raise ValueError("Conflicting broker evidence for the fixture order.")
         return next(iter(matches), None), next(iter(terminals), None)
 
-    async def _cancel_fixture_order(self, client: IB, owner: int, order: Order) -> bool:
+    async def _cancel_fixture_order(
+        self,
+        client: IB,
+        owner: int,
+        order: Order,
+        *,
+        permit: Callable[[Trade], bool] | None = None,
+    ) -> bool:
         ident = {"client": owner, "order_id": order.orderId, "order_ref": order.orderRef}
         try:
             working, terminal = await self._order_evidence(client, owner, order)
             if terminal is None:
+                if permit is not None and (working is None or not permit(working)):
+                    raise ValueError(
+                        "The working keeper no longer matches the cancellation evidence."
+                    )
                 if working is None:
                     # A send can lose its acknowledgement. The reserved ID
                     # belongs to this fixture only in the original connection.
@@ -435,27 +447,99 @@ class PaperOrders:
         self.last_quantity = quantity
         return quantity
 
+    def _keeper_remaining_size(self, working: Trade) -> float | None:
+        order = working.order
+        status = working.orderStatus
+        original = self.keeper_order
+        if (
+            original is None
+            or order.orderId != original.orderId
+            or order.permId <= 0
+            or self.keeper_id not in {0, order.permId}
+            or order.orderType != "STP"
+            or order.action != "SELL"
+            or order.totalQuantity != QUANTITY
+            or not math.isfinite(order.auxPrice)
+            or not math.isfinite(self.keeper_price)
+            or min(order.auxPrice, self.keeper_price) <= 0
+            or not math.isfinite(status.filled)
+            or not 0 <= status.filled < order.totalQuantity
+            or status.status not in _STABLE
+        ):
+            return None
+        # Remove float representation noise far below an ASX tick, then use
+        # QAT's sell-side normalization for both the approval and broker price.
+        if round_to_tick(round(order.auxPrice, 9), "ASX", "sell") != round_to_tick(
+            round(self.keeper_price, 9), "ASX", "sell"
+        ):
+            return None
+        remaining = order.totalQuantity - status.filled
+        # An open-order-only callback can omit remaining. The SDK's default
+        # zero is not a usable quantity for a working order.
+        if status.remaining != remaining:
+            return None
+        return remaining
+
     async def _remaining_keeper(self, quantity: float) -> int:
         if self.keeper_order is None:
             return 0
         working, _ = await self._order_evidence(self.client, CONTROLLER, self.keeper_order)
-        if working is None:
-            return 0
-        order = working.order
         if (
-            quantity > 0
-            and order.permId > 0
-            and self.keeper_id in {0, order.permId}
-            and order.orderType == "STP"
-            and order.action == "SELL"
-            and order.totalQuantity == quantity
-            and order.auxPrice == self.keeper_price
+            working is not None
+            and self._keeper_remaining_size(working) == quantity
             and working.orderStatus.filled == 0
-            and working.orderStatus.status in _STABLE
         ):
-            self.keeper_id = int(order.permId)
+            self.keeper_id = int(working.order.permId)
             return self.keeper_id
         return 0
+
+    async def _finish_keeper(self, quantity: float | None) -> tuple[int, bool, bool]:
+        """Return covering perm ID, whether the keeper is absent, and cleanup success."""
+        original = self.keeper_order
+        if original is None:
+            return 0, True, True
+        if quantity is None or quantity < 0:
+            return 0, False, True
+        try:
+            working, terminal = await self._order_evidence(self.client, CONTROLLER, original)
+        except Exception as exc:
+            self.write("keeper-unverified", str(exc))
+            return 0, False, True
+        if terminal is not None:
+            return 0, True, True
+        size = self._keeper_remaining_size(working) if working is not None else None
+        if size is None:
+            self.write("keeper-unverified", "No matching working keeper was verified.")
+            return 0, False, True
+        if quantity > 0 and size <= quantity:
+            if size == quantity and working is not None and working.orderStatus.filled == 0:
+                self.keeper_id = int(working.order.permId)
+                return self.keeper_id, False, True
+            self.write(
+                "keeper-unverified", "The broker stop does not prove full unfilled coverage."
+            )
+            return 0, False, True
+
+        # Only a verified flat holding or a verified oversized working order
+        # authorizes automatic cleanup. Recheck both before the cancel.
+        try:
+            book = await self._read("before-keeper-cleanup")
+            current = self._verified_holding(book) if book["positions_callbacks"] else None
+        except Exception as exc:
+            self.write("keeper-unverified", str(exc))
+            return 0, False, True
+        if current != quantity:
+            self.write("keeper-unverified", "The holding changed before keeper cleanup.")
+            return 0, False, True
+
+        def still_oversized(row: Trade) -> bool:
+            remaining = self._keeper_remaining_size(row)
+            return remaining is not None and (quantity == 0 or remaining > quantity)
+
+        cancelled = await self._cancel_fixture_order(
+            self.client, CONTROLLER, original, permit=still_oversized
+        )
+        return 0, cancelled, cancelled
 
     async def offer_close(self, quantity: float, keeper: int) -> None:
         if datetime.now(_SYDNEY).time() >= _CLOSE_CUTOFF:
@@ -480,8 +564,22 @@ class PaperOrders:
                 raise ValueError("The selected keeper changed after the close decision.")
             if datetime.now(_SYDNEY).time() >= _CLOSE_CUTOFF:
                 raise ValueError("The Sydney fixture cutoff passed before releasing the keeper.")
-            if not await self._cancel_fixture_order(self.client, CONTROLLER, self.keeper_order):
+
+            def still_covers(row: Trade) -> bool:
+                return (
+                    row.order.permId == keeper
+                    and self._keeper_remaining_size(row) == quantity
+                    and row.orderStatus.filled == 0
+                )
+
+            if not await self._cancel_fixture_order(
+                self.client, CONTROLLER, self.keeper_order, permit=still_covers
+            ):
                 raise ValueError("The keeper cancellation could not be confirmed.")
+        elif self.keeper_order is not None:
+            _, terminal = await self._order_evidence(self.client, CONTROLLER, self.keeper_order)
+            if terminal is None:
+                raise ValueError("The keeper could not be verified terminal. No sale was sent.")
         book = await self._read("after-keeper-cancel")
         if self._verified_holding(book) != quantity or book["orders"]:
             raise ValueError("The verified holding or order book changed during the close handoff.")
@@ -511,29 +609,40 @@ class PaperOrders:
                     complete = await self._cancel_fixture_order(client, owner, order) and complete
             await self._ensure_connected(self.client, CONTROLLER)
             book = await self._read("cleanup-book")
-            quantity = self._verified_holding(book)
+            quantity = (
+                self._verified_holding(book) if not linked or book["positions_callbacks"] else None
+            )
             if linked:
-                try:
-                    keeper = await self._remaining_keeper(quantity)
-                except Exception as exc:
-                    self.write("keeper-unverified", str(exc))
-                    keeper = 0
-                if not keeper and preserved is not None:
-                    complete = (
-                        await self._cancel_fixture_order(self.client, CONTROLLER, preserved)
-                        and complete
-                    )
-                    book = await self._read("after-invalid-keeper")
-                    quantity = self._verified_holding(book)
+                earlier_orders_terminal = complete
+                keeper, absent, keeper_clean = await self._finish_keeper(quantity)
+                complete = complete and keeper_clean
+                if quantity is not None:
+                    quantity = self.last_quantity
+                if absent and preserved is not None and quantity is not None:
+                    book = await self._read("after-keeper-review")
+                    quantity = self._verified_holding(book) if book["positions_callbacks"] else None
+                possibly_unprotected = quantity is None or (
+                    quantity > 0 and not keeper and not absent
+                )
                 self.write(
                     "protection-at-close",
                     {
                         "holding": quantity,
+                        "last_verified_holding": self.last_quantity,
                         "keeper": keeper,
-                        "unprotected": quantity > 0 and not keeper,
+                        "unprotected": quantity is not None and quantity > 0 and absent,
+                        "possibly_unprotected": possibly_unprotected,
                     },
                 )
-                if quantity > 0:
+                if possibly_unprotected:
+                    print(
+                        "The paper holding may be unprotected. See the verified holding "
+                        "and keeper evidence before deciding on a close.",
+                        file=sys.stderr,
+                    )
+                if quantity is not None and quantity > 0 and not earlier_orders_terminal:
+                    self.write("close-unavailable", "An earlier fixture order is unresolved.")
+                if quantity is not None and quantity > 0 and earlier_orders_terminal:
                     before_close = len(self.issued)
                     try:
                         await self.offer_close(quantity, keeper)
@@ -547,7 +656,9 @@ class PaperOrders:
         finally:
             try:
                 final = await self._read("final-book")
-                self.write("last-verified-holding", self._verified_holding(final))
+                if not linked or final["positions_callbacks"]:
+                    self._verified_holding(final)
+                self.write("last-verified-holding", self.last_quantity)
             except Exception as exc:
                 self.write(
                     "final-book-unavailable",
