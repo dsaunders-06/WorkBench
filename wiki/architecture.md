@@ -113,3 +113,20 @@ A manual TWS order can be individually cancelled by API client 0 after IBKR has 
 An alert can close after a completed order and position read in the same session shows the duplicate or excess stop condition is gone. An explicit zero row can establish a closed holding, while an omitted row leaves it unproved. The next verified clean scan can lift the reconciler's quarantine. This resolves the duplicate-stop condition and leaves the ordinary missing-protection checks in force.
 
 For cancellation, QAT shows the connected order group and lists every selected order and the retained stop in one confirmation with Cancel selected by default. The projected remaining book must contain one fully covering stop and no excess total working sell quantity. No working parent may be cancelled. Each listed cancellation requires independent broker confirmation with an explicit zero cumulative fill and the originally shown keeper's terms still in effect. An uncertain action stays halted with a recheck that sends no cancellations.
+
+
+## A02 decision-only operations
+
+A duplicate-stop alert can close as `condition-cleared-no-working-sells` when completed same-session order and position reads show an omitted holding and no nonterminal sell order for the symbol. Missing protection is checked separately. A later completed clean scan can lift the reconciler quarantine.
+
+### Client-0 binding
+
+The current IBKR Campus TWS API documentation confirms that client 0 can bind currently open manual TWS orders with `reqOpenOrders`. IBKR reports each bound permanent ID and assigned API ID. The call affects the current unbound manual scope, and binding a working exchange order causes cancellation and resubmission with possible loss of queue priority. QAT cannot undo that effect. The app shows the account-wide scope and these effects, requires an affirmative decision, checks the scope again, and verifies the resulting mappings. IBKR provides no atomic per-order binding call, so the confirmation also shows the race with a newly arrived order. A mismatch stays halted. Binding itself sends no cancellation. The normal selected-cancellation confirmation applies afterwards. [IBKR Campus tutorial](https://www.interactivebrokers.com/campus/?p=234566) · [Current API open-order and binding documentation](https://www.interactivebrokers.com/docs/tws-api/doc/order-management/open-orders) · [IBKR exchange-side effect](https://www.interactivebrokers.com/docs/tws-api/doc/orders/modify-order)
+
+IBKR documents TWS-created manual orders. Published documentation does not establish that IBKR Mobile, Client Portal, or IBKR Desktop origin orders can be bound by TWS client 0. QAT does not infer that capability from account-wide visibility. An unidentifiable candidate or unsupported route is refused with the source shown. The Web API documents a separate authenticated individual-order endpoint, which does not establish TWS binding rights. QAT does not use global cancellation. [IBKR Web API trading](https://www.interactivebrokers.com/campus/ibkr-api-page/web-api-trading/)
+
+### Closed recovery and paper evidence
+
+QAT anchors new exit recovery plans to the broker account, contract, and capture time. The closed-position review reconciles execution IDs and quantities, proves the order book is clear in the same session, uses pre-authorized Flex history when needed, and presents the evidence for an attributed clearance decision. [Closed exit recovery](../docs/reviews/a02-flat-position-operator-path.md)
+
+Request A succeeded on its approved retry. B and C are separately named scripted paper workflows that perform the API steps after DS decisions. Neither has been approved or run. [Request A review](../docs/reviews/a02-request-a-0e8ab69.md) · [Paper evidence runbook](../docs/reviews/a02-paper-gateway-evidence-plan.md)

@@ -147,6 +147,9 @@ class RiskConsoleScreen(QWidget):
         self.open_order_read_warning.setWordWrap(True)
         self.open_order_read_warning.setStyleSheet(theme.banner(theme.WARNING))
         layout.addWidget(self.open_order_read_warning)
+        self.closed_recovery_button = QPushButton("Review closed exit recovery…")
+        self.closed_recovery_button.clicked.connect(self._on_closed_recovery_clicked)
+        layout.addWidget(self.closed_recovery_button)
         self._refresh_protective_stops()
 
         kpi_row = QHBoxLayout()
@@ -358,6 +361,7 @@ class RiskConsoleScreen(QWidget):
         warning = oms.duplicate_stops.journal_error or oms.resting_orders_read_error or ""
         self.open_order_read_warning.setText(warning)
         self.open_order_read_warning.setVisible(bool(warning))
+        self.closed_recovery_button.setVisible(bool(oms.closed_recovery_symbols()))
 
     def _confirm_duplicate_cancel(
         self,
@@ -412,11 +416,17 @@ class RiskConsoleScreen(QWidget):
         defer = "Leave orders in place"
         recheck = "Recheck last cancellation"
         stops = {self._stop_text(stop, alert): stop for stop in alert.stops if stop.perm_id}
+        bind = "Review unbound IBKR manual orders"
+        has_unbound = any(not order.broker_order_id and order.perm_id for order in alert.orders)
         choices = [defer, recheck] if pending else [defer, *stops]
+        if has_unbound and not pending:
+            choices.append(bind)
         keep = self._choose_stop(self, f"{symbol} protective stops", "Stop to keep", choices)
         if keep is None:
             return
-        if keep == defer:
+        if keep == bind:
+            self._schedule(self._review_manual_stop_binding(alert, operator))
+        elif keep == defer:
             self._schedule(self._resolve_duplicate_stop(alert, operator, (), None))
         elif keep == recheck and pending:
             self._schedule(self._resolve_duplicate_stop(alert, operator, *pending, recheck=True))
@@ -448,6 +458,85 @@ class RiskConsoleScreen(QWidget):
                         retained.perm_id,
                     )
                 )
+
+    def _on_closed_recovery_clicked(self) -> None:
+        symbol = self._choose_stop(
+            self,
+            "Review closed exit recovery",
+            "Symbol",
+            self.runtime.oms.closed_recovery_symbols(),
+        )
+        if symbol is not None:
+            self._schedule(self._review_closed_recovery(symbol))
+
+    async def _review_closed_recovery(self, symbol: str) -> None:
+        operator = self.runtime.settings.operator_name.strip()
+        if not operator:
+            QMessageBox.warning(self, "Operator name required", "Configure an operator name first.")
+            return
+        self.closed_recovery_button.setEnabled(False)
+        try:
+            proof = await self.runtime.oms.review_closed_recovery(symbol)
+            plan = proof.plan
+            fills = "\n".join(
+                f"{fill.execution_id} · {fill.quantity:g} shares · {fill.executed_at.isoformat()}"
+                for fill in proof.executions
+            )
+            answer = QMessageBox.question(
+                self,
+                f"Clear {plan.symbol} exit recovery?",
+                f"{plan.capture_account} · contract {plan.capture_con_id} · "
+                f"{plan.quantity:g} shares closed. No working order.\n"
+                f"Evidence from {proof.source}\n{fills}\n\n"
+                "QAT will remove this recovery plan and keep the kill switch as it is.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                await self.runtime.oms.clear_closed_recovery(proof, operator=operator)
+                QMessageBox.information(
+                    self, "Exit recovery cleared", f"{symbol} plan cleared and audited."
+                )
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Exit recovery review", str(exc) or "Broker evidence was unavailable."
+            )
+        finally:
+            self.closed_recovery_button.setEnabled(True)
+            self._refresh_protective_stops()
+
+    async def _review_manual_stop_binding(self, alert: DuplicateStopAlert, operator: str) -> None:
+        oms = self.runtime.oms
+        try:
+            scope = await oms.preview_manual_stop_binding(alert)
+            lines = [f"{order.symbol} · {self._stop_text(order, alert)}" for order in scope]
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("Confirm account-wide IBKR manual-order binding")
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            dialog.setText(
+                "IBKR will bind all listed orders to client 0. It cancels and resubmits working "
+                "exchange orders during binding, which may lose queue priority. QAT cannot undo "
+                "binding. IBKR does not offer an atomic per-order binding request, so a new order "
+                "could appear between the final check and binding. No cancellation is authorized "
+                "by this confirmation. IBKR documents this mechanism for manual TWS "
+                "orders. Binding Mobile, Client Portal or IBKR Desktop orders is unverified. "
+                "Source: interactivebrokers.com/docs/tws-api/doc/order-management/open-orders"
+            )
+            dialog.setDetailedText("\n".join(lines))
+            dialog.setInformativeText("\n".join(lines))
+            dialog.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+            )
+            dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if dialog.exec() != QMessageBox.StandardButton.Yes:
+                return
+            message = await oms.confirm_manual_stop_binding(alert, scope, operator=operator)
+            if message.startswith("Manual orders were bound"):
+                await oms.check_resting_orders(allow_orphan_cancel=False)
+            self._refresh_protective_stops()
+            QMessageBox.information(self, "IBKR manual-order binding", message)
+        except Exception as exc:
+            QMessageBox.warning(self, "IBKR manual-order binding", str(exc))
 
     async def _resolve_duplicate_stop(
         self,

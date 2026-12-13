@@ -1,0 +1,415 @@
+"""Decision-only paper order evidence. The two request names require separate approval."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from ib_async import IB, LimitOrder, MarketOrder, Order, Stock, StopOrder
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+
+from qat.application_lock import ApplicationLock  # noqa: E402
+from qat.config import Settings  # noqa: E402
+from qat.data.broker.ib_adapter import IBAdapter  # noqa: E402
+from qat.domain.bus import EventBus  # noqa: E402
+from qat.domain.market_calendar import session_for  # noqa: E402
+from qat.domain.oms.oms import OMS  # noqa: E402
+from qat.domain.risk_engine.engine import RiskEngine  # noqa: E402
+from qat.domain.risk_engine.kill_switch import KillSwitch  # noqa: E402
+from scripts.a02_paper_gateway_evidence import (  # noqa: E402
+    ACCOUNT,
+    HOST,
+    PORT,
+    QUANTITY,
+    SYMBOL,
+    capture,
+    position_outcome,
+    validate_executions,
+)
+
+APPROVALS = {
+    "explicit-zero": "A02 paper Gateway explicit-zero evidence",
+    "linked": "A02 paper linked and owner-client cancellation",
+}
+CONTROLLER, ORIGIN = 100, 101
+_STABLE = {"Submitted", "PreSubmitted"}
+
+
+async def run_explicit_zero(fixture: Any) -> None:
+    await fixture.snapshot("before", 0)
+    await fixture.market("BUY")
+    await fixture.snapshot("bought", QUANTITY)
+    await fixture.market("SELL")
+    await fixture.snapshot("flat", 0)
+    await fixture.reopen()
+    await fixture.snapshot("flat_after_reconnect", 0)
+
+
+async def run_linked(
+    fixture: Any, keep_price: float, extra_price: float, target_price: float
+) -> None:
+    await fixture.snapshot("before", 0)
+    await fixture.linked_preflight(keep_price, extra_price, target_price)
+    await fixture.market("BUY")
+    await fixture.snapshot("bought", QUANTITY)
+    keeper = await fixture.keeper(keep_price)
+    selected = await fixture.extra_group(extra_price, target_price)
+    await fixture.resolve(selected, keeper)
+    await fixture.snapshot_linked(keeper)
+
+
+class PaperOrders:
+    def __init__(self, write: Callable[[str, Any], None], state: Path) -> None:
+        self.write = write
+        self.state = state
+        self.client = IB()
+        self.contract = Stock(SYMBOL, "SMART", "AUD", primaryExchange="ASX")
+        self.seen: set[str] = set()
+        self.sale: set[str] = set()
+        self.reference = 0.0
+        self.keeper_id = 0
+        self.last_quantity: int | None = None
+        self.origin: IB | None = None
+
+    @staticmethod
+    def require_account(client: IB) -> None:
+        if not client.isConnected() or client.managedAccounts() != [ACCOUNT]:
+            raise ValueError("The approved single paper account could not be verified.")
+
+    async def _connect(self, client: IB, client_id: int) -> None:
+        await client.connectAsync(
+            HOST,
+            PORT,
+            client_id,
+            readonly=True,
+            account=ACCOUNT,
+            timeout=4,
+            raiseSyncErrors=True,
+        )
+        self.require_account(client)
+
+    async def reopen(self) -> None:
+        self.client.disconnect()
+        await self._connect(self.client, CONTROLLER)
+
+    async def start(self) -> None:
+        await self._connect(self.client, CONTROLLER)
+        rows = await asyncio.wait_for(self.client.qualifyContractsAsync(self.contract), 8)
+        if len(rows) != 1 or self.contract.conId <= 0:
+            raise ValueError("The approved ASX paper contract could not be qualified.")
+
+    async def _read(self, label: str) -> dict[str, Any]:
+        self.require_account(self.client)
+        evidence = await capture(self.client, self.contract.conId)
+        self.require_account(self.client)
+        self.write(label, evidence)
+        return evidence
+
+    async def snapshot(self, label: str, quantity: int) -> None:
+        row = await self._read(label)
+        outcome = position_outcome(row, quantity)
+        self.write(label + "-outcome", outcome)
+        if label == "before":
+            self.seen = {item["execution_id"] for item in row["executions"]}
+        elif label == "bought":
+            self.seen = validate_executions(row, self.seen, {"BOT", "BUY"})
+        elif label == "flat":
+            self.sale = validate_executions(row, self.seen, {"SLD", "SELL"}) - self.seen
+        elif not self.sale.issubset({item["execution_id"] for item in row["executions"]}):
+            raise ValueError("The fresh flat read did not confirm the approved sale.")
+        self.last_quantity = quantity
+
+    async def _wait(self, trade: Any, *, market: bool) -> int:
+        async with asyncio.timeout(30):
+            while True:
+                row = trade.orderStatus
+                if (
+                    market
+                    and row.status == "Filled"
+                    and row.filled == QUANTITY
+                    and trade.order.permId
+                ):
+                    if trade.order.action == "BUY":
+                        self.reference = float(row.avgFillPrice)
+                    return int(trade.order.permId)
+                if not market and row.status in _STABLE and row.filled == 0 and trade.order.permId:
+                    return int(trade.order.permId)
+                if row.status in {"Cancelled", "ApiCancelled", "Inactive", "Filled"} or (
+                    not market and row.filled != 0
+                ):
+                    raise ValueError(
+                        "A paper order reached an unexpected state. No retry was sent."
+                    )
+                await asyncio.sleep(0.1)
+
+    def _place(self, client: IB, order: Order) -> Any:
+        self.require_account(client)
+        session = session_for("ASX")
+        if session.trading_state != "continuous" or (session.seconds_to_close or 0) < 120:
+            raise ValueError("A continuous ASX session with two minutes remaining is required.")
+        if (
+            order.account != ACCOUNT
+            or order.totalQuantity != QUANTITY
+            or order.action not in {"BUY", "SELL"}
+            or order.orderType not in {"MKT", "STP", "LMT"}
+        ):
+            raise ValueError("The proposed order is outside the approved paper fixture.")
+        self.write(
+            "order-intent",
+            {
+                "client_id": client.client.clientId,
+                "con_id": self.contract.conId,
+                "side": order.action,
+                "type": order.orderType,
+                "quantity": order.totalQuantity,
+                "price": (
+                    None
+                    if order.orderType == "MKT"
+                    else (order.auxPrice if order.orderType == "STP" else order.lmtPrice)
+                ),
+                "oca_group": order.ocaGroup,
+                "transmit": order.transmit,
+            },
+        )
+        trade = client.placeOrder(self.contract, order)
+        self.write("order-issued", {"order_id": trade.order.orderId, "order_ref": order.orderRef})
+        return trade
+
+    async def market(self, side: str) -> None:
+        expected = 0 if side == "BUY" else QUANTITY
+        if self.last_quantity != expected:
+            raise ValueError("The prior position capture does not authorize this market order.")
+        # Read immediately before sending, so a separate paper order is not
+        # silently included in the fixture.
+        position_outcome(await self._read("before-market-" + side), expected)
+        order = MarketOrder(side, QUANTITY, account=ACCOUNT, tif="DAY", orderRef=uuid4().hex)
+        perm_id = await self._wait(self._place(self.client, order), market=True)
+        self.write("market-confirmed", {"side": side, "perm_id": perm_id})
+
+    async def _current_quote(self) -> tuple[float, float]:
+        self.require_account(self.client)
+        rows = await asyncio.wait_for(self.client.reqTickersAsync(self.contract), 8)
+        if len(rows) != 1 or not (0 < rows[0].bid <= rows[0].ask < math.inf):
+            raise ValueError(
+                "A current finite bid and ask are required for conditional paper orders."
+            )
+        self.write("paper-quote", {"bid": rows[0].bid, "ask": rows[0].ask})
+        return float(rows[0].bid), float(rows[0].ask)
+
+    async def linked_preflight(
+        self, keep_price: float, stop_price: float, target_price: float
+    ) -> None:
+        bid, ask = await self._current_quote()
+        if not (0 < keep_price < bid and 0 < stop_price < bid <= ask < target_price):
+            raise ValueError("The approved conditional order prices do not surround the quote.")
+
+    async def keeper(self, price: float) -> int:
+        position_outcome(await self._read("before-keeper"), QUANTITY)
+        bid, _ = await self._current_quote()
+        if not 0 < price < min(self.reference, bid):
+            raise ValueError("The approved keeper price is not below the paper entry price.")
+        order = StopOrder("SELL", QUANTITY, price, account=ACCOUNT, tif="DAY", orderRef=uuid4().hex)
+        self.keeper_id = await self._wait(self._place(self.client, order), market=False)
+        self.write("keeper-confirmed", self.keeper_id)
+        return self.keeper_id
+
+    async def _verify_stops(self, label: str, expected: set[int]) -> None:
+        snapshot = await self._read(label)
+        rows = snapshot["positions_callbacks"]
+        if (
+            len(rows) != 1
+            or rows[0]["account"] != ACCOUNT
+            or rows[0]["quantity"] != QUANTITY
+            or len(snapshot["orders"]) != len(expected)
+            or {row["perm_id"] for row in snapshot["orders"]} != expected
+            or any(row["status"] not in _STABLE for row in snapshot["orders"])
+        ):
+            raise ValueError(
+                "The observed paper holding or working orders differ from the fixture."
+            )
+
+    async def extra_group(self, stop_price: float, target_price: float) -> tuple[int, int]:
+        await self._verify_stops("before-extra-group", {self.keeper_id})
+        if not 0 < stop_price < self.reference < target_price:
+            raise ValueError("The approved extra prices no longer surround the paper entry price.")
+        self.origin = IB()
+        try:
+            await self._connect(self.origin, ORIGIN)
+            await self._verify_stops("before-extra-send", {self.keeper_id})
+            bid, ask = await self._current_quote()
+            if not 0 < stop_price < bid <= ask < target_price:
+                raise ValueError(
+                    "The approved stop and target do not surround the current paper quote."
+                )
+            opts = dict(account=ACCOUNT, tif="DAY", ocaGroup=uuid4().hex, ocaType=1)
+            stop = StopOrder(
+                "SELL", QUANTITY, stop_price, **opts, transmit=False, orderRef=uuid4().hex
+            )
+            target = LimitOrder("SELL", QUANTITY, target_price, **opts, orderRef=uuid4().hex)
+            first = self._place(self.origin, stop)
+            last = self._place(self.origin, target)
+            ids = (await self._wait(first, market=False), await self._wait(last, market=False))
+            self.write("linked-orders-confirmed", ids)
+            return ids
+        finally:
+            self.origin.disconnect()
+
+    async def resolve(self, selected: tuple[int, int], keeper: int) -> None:
+        await self._verify_stops("before-linked-resolution", {keeper, *selected})
+        bus = EventBus()
+        settings = Settings(
+            _env_file=None,
+            data_dir=str(self.state),
+            broker="ibkr",
+            market="ASX",
+            trading_mode="paper",
+            execution_mode="recommend",
+            operator_name="DS",
+            ibkr_host=HOST,
+            ibkr_port=PORT,
+            ibkr_client_id=CONTROLLER,
+            ibkr_account_id=ACCOUNT,
+            resting_order_cancel_enabled=False,
+        )
+        broker = IBAdapter(self.client, bus, settings=settings)
+        switch = KillSwitch(self.state)
+        switch.trip("DS paper fixture is suspended")
+        oms = OMS(broker, RiskEngine(bus, switch, settings=settings), switch, settings=settings)
+        await oms.check_resting_orders(allow_orphan_cancel=False)
+        alerts = oms.duplicate_stop_alerts()
+        if len(alerts) != 1 or {order.perm_id for order in alerts[0].orders} != {keeper, *selected}:
+            raise ValueError("QAT did not observe the approved protective-stop group.")
+        preview = [
+            (order.perm_id, order.quantity, order.stop_price, order.limit_price)
+            for order in alerts[0].orders
+        ]
+        self.write("resolution-offered", {"orders": preview, "cancel": selected, "keep": keeper})
+        decision = await asyncio.to_thread(
+            input, f"Paper orders {preview}. Cancel {selected} and keep {keeper}? Type CONFIRM: "
+        )
+        if decision != "CONFIRM":
+            raise ValueError("DS deferred the linked cancellation.")
+        result = await oms.resolve_duplicate_stop(
+            alerts[0],
+            operator="DS",
+            cancel_perm_ids=selected,
+            keep_perm_id=keeper,
+        )
+        self.write("resolution-result", result)
+        if oms.duplicate_stop_alerts():
+            raise ValueError("QAT did not confirm the linked cancellation. No order was retried.")
+
+    async def snapshot_linked(self, keeper: int) -> None:
+        await self._verify_stops("final-protected-holding", {keeper})
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", choices=APPROVALS)
+    parser.add_argument("--approval", required=True)
+    parser.add_argument("--approved-commit", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--keeper", type=float)
+    parser.add_argument("--extra-stop", type=float)
+    parser.add_argument("--target", type=float)
+    args = parser.parse_args()
+    if args.approval != APPROVALS[args.request]:
+        parser.error("The named DS approval must match the scripted request.")
+    commit = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+        text=True,
+        timeout=10,
+    ).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", args.approved_commit) or commit != args.approved_commit:
+        parser.error("The checkout does not match the approved full commit.")
+    if subprocess.check_output(
+        ["git", "-C", str(ROOT), "status", "--porcelain=v1", "--untracked-files=all"],
+        text=True,
+        timeout=10,
+    ):
+        parser.error("The evidence checkout is dirty.")
+    output = args.output.resolve()
+    if any((path / ".git").exists() for path in output.parents):
+        parser.error("A fresh private evidence path outside Git is required.")
+    prices = (args.keeper, args.extra_stop, args.target)
+    if args.request == "linked" and any(
+        value is None or not math.isfinite(value) or value <= 0 for value in prices
+    ):
+        parser.error("The three approved fixture prices are required.")
+    extra = (
+        f" then keeper stop {prices[0]}, extra stop {prices[1]} and linked target {prices[2]}. "
+        "Each sells 20 paper shares. Before resolution, the extra orders increase sell exposure. "
+        "The successful end state is still long 20 with the keeper."
+        if args.request == "linked"
+        else " then one 20-share market SELL. No stop is placed. The successful end state is flat."
+    )
+    print(f"{args.approval}\nPaper account {ACCOUNT}, BHP.AX: one 20-share market BUY" + extra)
+    if (
+        input("Trading must remain suspended. Authorize this exact fixture? Type APPROVE: ")
+        != "APPROVE"
+    ):
+        return 2
+    state = output.with_suffix(".state")
+    with output.open("x", encoding="utf-8") as handle:
+
+        def write(step: str, evidence: Any) -> None:
+            handle.write(
+                json.dumps(
+                    {
+                        "step": step,
+                        "utc": datetime.now(UTC).isoformat(),
+                        "evidence": evidence,
+                    },
+                    default=str,
+                )
+                + "\n"
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        write("approval", {"name": args.approval, "commit": commit, "account": ACCOUNT})
+        state.mkdir(exist_ok=False)
+        fixture = PaperOrders(write, state)
+
+        async def run() -> None:
+            try:
+                await fixture.start()
+                if args.request == "linked":
+                    await run_linked(fixture, *prices)
+                else:
+                    await run_explicit_zero(fixture)
+            except Exception:
+                if fixture.client.isConnected():
+                    try:
+                        await fixture._read("failure-book")
+                    except Exception as capture_error:
+                        write("failure-book-unavailable", str(capture_error))
+                raise
+            finally:
+                fixture.client.disconnect()
+
+        try:
+            with ApplicationLock():
+                asyncio.run(run())
+        except Exception as exc:
+            write("stopped", f"{type(exc).__name__}: {exc}")
+            return 1
+        write("complete", args.request)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

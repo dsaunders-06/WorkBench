@@ -443,3 +443,74 @@ async def test_terminal_without_zero_fill_proof_cannot_confirm_even_if_holding_m
         assert audit(tmp_path)[-1]["result"] == "uncertain"
         assert oms.kill_switch.tripped
     assert broker.sent == [22]
+
+
+@pytest.mark.asyncio
+async def test_closed_in_prior_session_can_clear_alert_with_omitted_position_after_reconnect(
+    tmp_path,
+):
+    oms, broker = make_oms(tmp_path)
+    await alert_for(oms)
+
+    broker.session += 1
+    broker.orders.clear()
+    broker.holdings.clear()
+    await oms.check_resting_orders()
+
+    assert not oms.duplicate_stop_alerts()
+    assert oms.resting_order_anomalies.get("AAA.AX")
+    result = audit(tmp_path)[-1]
+    assert result["result"] == "condition-cleared-no-working-sells"
+    assert result["after"]["session"] == broker.session
+    assert result["after"]["holding"] is None
+    await oms.check_resting_orders()
+    assert not oms.resting_order_anomalies.get("AAA.AX")
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+async def test_omission_cannot_clear_alert_with_a_remaining_sell_target(tmp_path):
+    oms, broker = make_oms(tmp_path)
+    await alert_for(oms)
+    broker.session += 1
+    broker.holdings.clear()
+    broker.orders[:] = [replace(stop(22), order_type="LMT", limit_price=110)]
+    await oms.check_resting_orders()
+    assert oms.duplicate_stop_alerts()
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drift", [False, True])
+async def test_binding_reconfirms_the_entire_visible_manual_scope(tmp_path, drift):
+    oms, broker = make_oms(tmp_path)
+    existing = replace(stop(22), owner_client_id=0, broker_order_id=0)
+    extra = replace(stop(33), owner_client_id=0, broker_order_id=0, symbol="BBB.AX", con_id=456)
+    broker.orders = [stop(11), existing, extra]
+
+    async def preview():
+        return tuple(order for order in broker.orders if not order.broker_order_id)
+
+    async def bind(approved, authorize):
+        if approved != await preview():
+            raise ValueError("Binding inventory changed")
+        authorize()
+        return tuple(replace(order, broker_order_id=-order.perm_id) for order in approved)
+
+    broker.preview_manual_binding = preview
+    broker.bind_manual_orders = bind
+    alert = await alert_for(oms)
+    shown = await oms.preview_manual_stop_binding(alert)
+    assert {row.perm_id for row in shown} == {22, 33}
+    assert not audit(tmp_path)
+    if drift:
+        broker.orders.append(replace(extra, perm_id=44))
+    result = await oms.confirm_manual_stop_binding(alert, shown, operator="DS")
+    assert ("changed" if drift else "bound") in result.lower()
+    assert broker.sent == []
+    rows = audit(tmp_path)
+    if drift:
+        assert [row["result"] for row in rows] == ["binding-refused"]
+    else:
+        assert [row["result"] for row in rows] == ["binding-authorized", "binding-confirmed"]
+        assert {row["perm_id"] for row in rows[-1]["after"]} == {22, 33}

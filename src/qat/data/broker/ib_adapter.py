@@ -73,7 +73,9 @@ from qat.data.broker.ticks import round_to_tick
 from qat.data.symbols import from_ibkr
 from qat.domain.bus import EventBus
 from qat.domain.events import BrokerOrderIdResolvedEvent, KillSwitchEvent, OrderRejectedEvent
+from qat.domain.oms.closed_recovery import ClosingExecution
 from qat.domain.oms.duplicate_stop_resolution import is_sell_stop, validate_cancel_effects
+from qat.domain.oms.exit_recovery import ExitRecovery
 from qat.domain.oms.resting_orders import TERMINAL_STATUSES, WORKING_STATUSES
 
 logger = logging.getLogger(__name__)
@@ -1296,6 +1298,44 @@ class IBAdapter:
             symbol, operator=configured, ds_approval_ref=ds_approval_ref.strip()
         )
 
+    async def closing_executions(self, plan: ExitRecovery) -> list[ClosingExecution]:
+        request = getattr(self.ib_client, "reqExecutionsAsync", None)
+        if not callable(request) or plan.capture_account != self.settings.ibkr_account_id:
+            raise ValueError("IBKR cannot retrieve executions for the recovery account.")
+        self._require_open_order_sync()
+        session = self.open_order_session()
+        fills = await self._call(
+            request(ExecutionFilter(acctCode=plan.capture_account)), "closed recovery executions"
+        )
+        self._require_open_order_sync(session=session)
+        rows = []
+        for fill in fills:
+            contract = fill.contract
+            if int(contract.conId or 0) != plan.capture_con_id:
+                if from_ibkr(contract.symbol, self.settings.market) == plan.symbol:
+                    raise ValueError("IBKR execution contract conflicts with the recovery plan.")
+                continue
+            native = fill.execution
+            normalized = from_ib_fill(fill, self.settings.market)
+            if (
+                normalized is None
+                or normalized.execution_quantity is None
+                or str(native.acctNumber) != plan.capture_account
+            ):
+                raise ValueError("IBKR returned an unattributable recovery execution.")
+            rows.append(
+                ClosingExecution(
+                    str(native.execId or ""),
+                    int(native.permId or 0),
+                    str(native.acctNumber),
+                    int(contract.conId),
+                    normalized.side,
+                    normalized.execution_quantity,
+                    normalized.filled_at,
+                )
+            )
+        return rows
+
     async def completed_orders(self) -> list[RestingOrder]:
         """Broker terminal rows, including legacy rows with orderId zero.
 
@@ -1842,6 +1882,122 @@ class IBAdapter:
             if getattr(leg, "orderType", None) == order_type:
                 return leg
         return None
+
+    @staticmethod
+    def _unbound_manual_orders(
+        orders: list[RestingOrder], account: str
+    ) -> tuple[RestingOrder, ...]:
+        unbound = [
+            order
+            for order in orders
+            if not order.broker_order_id and order.status not in TERMINAL_STATUSES
+        ]
+        ids = {order.perm_id for order in unbound}
+        if (
+            not account
+            or len(ids) != len(unbound)
+            or 0 in ids
+            or any(
+                order.account != account or order.owner_client_id != 0 or order.con_id <= 0
+                for order in unbound
+            )
+        ):
+            raise SelectedStopRefused(
+                "The account-wide binding scope is not identifiable. "
+                "IBKR documents binding for manual TWS orders only. "
+                "https://www.interactivebrokers.com/docs/tws-api/doc/order-management/open-orders"
+            )
+        return tuple(sorted(unbound, key=lambda order: order.perm_id))
+
+    async def preview_manual_binding(self) -> tuple[RestingOrder, ...]:
+        if self.read_only:
+            raise SelectedStopRefused("This connection does not permit order binding.")
+        return self._unbound_manual_orders(await self.open_orders(), self.settings.ibkr_account_id)
+
+    async def bind_manual_orders(
+        self,
+        approved: tuple[RestingOrder, ...],
+        authorize: Callable[[], None],
+    ) -> tuple[RestingOrder, ...]:
+        """Bind precisely the displayed account-wide scope and send no cancellations."""
+        if self.read_only or not approved:
+            raise SelectedStopRefused(
+                "A writable connection and a shown binding scope are required."
+            )
+        account = self.settings.ibkr_account_id
+        if self.settings.ibkr_client_id == 0:
+            return await self._bind_visible_manual_orders(account, approved, authorize)
+        async with self._open_protective_owner(0, account) as route:
+            return await route._bind_visible_manual_orders(account, approved, authorize)
+
+    async def _bind_visible_manual_orders(
+        self,
+        account: str,
+        approved: tuple[RestingOrder, ...],
+        authorize: Callable[[], None],
+    ) -> tuple[RestingOrder, ...]:
+        if self.settings.ibkr_client_id != 0 or self.read_only:
+            raise SelectedStopRefused("Manual orders must be bound through writable client 0.")
+        self._require_managed_account()
+        session = self.open_order_session()
+        before = self._unbound_manual_orders(await self.open_orders(), account)
+        if before != approved:
+            raise SelectedStopRefused("The account-wide binding scope changed. Review it again.")
+        request = getattr(self.ib_client, "reqOpenOrdersAsync", None)
+        wrapper = getattr(self.ib_client, "wrapper", None)
+        original = getattr(wrapper, "orderBound", None)
+        if not callable(request) or not callable(original):
+            raise SelectedStopRefused("This connection cannot prove IBKR order binding.")
+        expected = {order.perm_id for order in before}
+        mapped: dict[int, int] = {}
+
+        def observe(perm_id: int, client_id: int, order_id: int) -> None:
+            if client_id == 0:
+                mapped[perm_id] = order_id
+            original(perm_id, client_id, order_id)
+
+        async with self._open_orders_gate():
+            self._require_open_order_sync(session=session)
+            self._require_managed_account()
+            pending = getattr(self, "_open_orders_request", None)
+            if pending is not None and not pending.done():
+                raise SelectedStopRefused("An earlier open-order request is still pending.")
+            setattr(wrapper, "orderBound", observe)  # noqa: B010 - Scoped wire callback.
+            try:
+                authorize()
+                pending = asyncio.ensure_future(request())
+                self._open_orders_request = pending
+                await self._call(asyncio.shield(pending), "client-0 manual-order binding")
+            finally:
+                setattr(wrapper, "orderBound", original)  # noqa: B010 - Restore the wire callback.
+        after = await self.open_orders()
+        self._require_open_order_sync(session=session)
+        bound = tuple(
+            sorted(
+                (order for order in after if order.perm_id in expected),
+                key=lambda order: order.perm_id,
+            )
+        )
+        if (
+            set(mapped) != expected
+            or len(bound) != len(before)
+            or any(
+                new.owner_client_id != 0
+                or not mapped.get(old.perm_id)
+                or new.broker_order_id != mapped[old.perm_id]
+                or replace(
+                    new,
+                    order_id=old.order_id,
+                    broker_order_id=0,
+                    status=old.status,
+                    why_held=old.why_held,
+                )
+                != old
+                for old, new in zip(before, bound, strict=True)
+            )
+        ):
+            raise RuntimeError("The broker did not verify the exact approved binding scope.")
+        return bound
 
     @asynccontextmanager
     async def protective_cancel_session(

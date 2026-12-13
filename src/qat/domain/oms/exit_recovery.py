@@ -36,6 +36,9 @@ class ExitRecovery:
     previous_order_ref: str | None = None
     replacement_order_ref: str | None = None
     replacement_app_order_id: str | None = None
+    capture_account: str = ""
+    capture_con_id: int = 0
+    captured_at: str = ""
 
 
 class ExitRecoveryStore:

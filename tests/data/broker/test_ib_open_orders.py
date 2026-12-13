@@ -418,3 +418,48 @@ async def test_terminal_snapshot_uses_wire_completion_fill_quantity(tmp_path, re
     rows = await adapter.completed_orders()
     assert len(rows) == 1
     assert rows[0].filled_quantity == reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unexpected", [False, True])
+async def test_client_zero_binds_once_and_verifies_every_order_bound_callback(unexpected):
+    from dataclasses import replace
+
+    from qat.config import Settings
+
+    adapter = IBAdapter.__new__(IBAdapter)
+    adapter.settings = Settings(_env_file=None, ibkr_client_id=0, ibkr_account_id="DUQ200898")
+    adapter.read_only = False
+    raw = _trade(client_id=0, order_id=0, perm_id=22)
+    raw.contract.conId = 123
+    unbound = from_ib_open_order(raw)
+    bound = replace(unbound, broker_order_id=-41)
+    authorized = []
+    sent = []
+    wrapper = SimpleNamespace(orderBound=lambda *_args: None)
+
+    async def orders():
+        return [bound] if sent else [unbound]
+
+    async def request():
+        assert authorized == ["approve"]
+        sent.append("reqOpenOrders")
+        wrapper.orderBound(22, 0, -41)
+        if unexpected:
+            wrapper.orderBound(23, 0, -42)
+        return []
+
+    adapter.open_orders = orders
+    adapter.ib_client = SimpleNamespace(
+        wrapper=wrapper,
+        reqOpenOrdersAsync=request,
+        managedAccounts=lambda: ["DUQ200898"],
+    )
+    if unexpected:
+        with pytest.raises(RuntimeError, match="exact approved binding scope"):
+            await adapter.bind_manual_orders((unbound,), lambda: authorized.append("approve"))
+    else:
+        assert await adapter.bind_manual_orders(
+            (unbound,), lambda: authorized.append("approve")
+        ) == (bound,)
+    assert sent == ["reqOpenOrders"]

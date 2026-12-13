@@ -38,6 +38,7 @@ from qat.data.broker.adapter import (
     is_protective_leg,
     spendable_from,
 )
+from qat.data.broker.flex_recovery import closing_flex_executions
 from qat.data.broker.mock_broker import new_order_id
 from qat.data.broker.pending_legs import leg_order_ref
 from qat.domain.bus import EventBus
@@ -51,6 +52,7 @@ from qat.domain.events import (
     OrderRejectedEvent,
 )
 from qat.domain.oms.anomaly import PositionAnomalyStore
+from qat.domain.oms.closed_recovery import ClosedExitProof, ClosedRecoveryReview
 from qat.domain.oms.duplicate_stop_resolution import DuplicateStopAlert, DuplicateStopResolution
 from qat.domain.oms.exit_recovery import ExitAttempt, ExitRecovery, ExitRecoveryStore
 from qat.domain.oms.order_identity import OrderIdentityStore
@@ -759,7 +761,9 @@ class OMS:
                     return False
                 # The acknowledgement of an initially unprotected exit can
                 # also be lost. Persist its intent without inventing a stop.
-                self._exit_recovery.put(ExitRecovery(symbol, held, None))
+                self._exit_recovery.put(
+                    await self._capture_exit_plan(ExitRecovery(symbol, held, None), session)
+                )
                 return True
             stops = [o for o in mine if o.stop_price is not None and o.stop_price > 0]
             if held is None or held <= 0 or quantity > held + _POSITION_EPSILON or len(stops) != 1:
@@ -772,11 +776,14 @@ class OMS:
                 return False
             # A failed durable write refuses BEFORE touching the broker.
             self._exit_recovery.put(
-                ExitRecovery(
-                    symbol,
-                    held,
-                    stop,
-                    other_orders_present=any(o.symbol != symbol for o in working),
+                await self._capture_exit_plan(
+                    ExitRecovery(
+                        symbol,
+                        held,
+                        stop,
+                        other_orders_present=any(o.symbol != symbol for o in working),
+                    ),
+                    session,
                 )
             )
             # Keep the stop until every target cancellation has settled. IBKR
@@ -1997,7 +2004,12 @@ class OMS:
             if self._exit_recovery is not None:
                 try:
                     if order.symbol not in self._exit_recovery.plans:
-                        self._exit_recovery.put(ExitRecovery(order.symbol, held, None))
+                        self._exit_recovery.put(
+                            await self._capture_exit_plan(
+                                ExitRecovery(order.symbol, held, None),
+                                release_session,
+                            )
+                        )
                     self._exit_recovery.stage(order.symbol, "uncertain")
                 except OSError:
                     order.status = "rejected"
@@ -4390,8 +4402,63 @@ class OMS:
                 await self._verify_execution_holds()
         return bool(unexplained)
 
+    async def _capture_exit_plan(self, plan: ExitRecovery, session: int | None) -> ExitRecovery:
+        if not self._execution_history_required:
+            return plan
+        positions = [row for row in await self._qat_positions() if row.symbol == plan.symbol]
+        self._require_open_order_session(session)
+        if len(positions) == 1 and positions[0].account and positions[0].con_id > 0:
+            row = positions[0]
+            if not math.isclose(row.quantity, plan.quantity, rel_tol=0, abs_tol=_POSITION_EPSILON):
+                raise ValueError("The broker holding changed during recovery capture.")
+            return replace(
+                plan,
+                capture_account=row.account,
+                capture_con_id=row.con_id,
+                captured_at=self._now().isoformat(),
+            )
+        return plan
+
+    def closed_recovery_symbols(self) -> list[str]:
+        return sorted(self._exit_recovery.plans) if self._exit_recovery is not None else []
+
+    def _closed_recovery_review(self) -> ClosedRecoveryReview:
+        if self._exit_recovery is None:
+            raise ValueError("The exit recovery journal is unavailable.")
+        return ClosedRecoveryReview(
+            self.broker,
+            self._exit_recovery,
+            flex=closing_flex_executions,
+            clock=self._now,
+            timeout=self.duplicate_stops.timeout,
+        )
+
+    async def review_closed_recovery(self, symbol: str) -> ClosedExitProof:
+        async with self._signoff_lock:
+            return await self._closed_recovery_review().collect(symbol)
+
+    async def clear_closed_recovery(self, proof: ClosedExitProof, *, operator: str) -> None:
+        async with self._signoff_lock:
+            await self._closed_recovery_review().clear(proof, operator=operator)
+
     def duplicate_stop_alerts(self) -> list[DuplicateStopAlert]:
         return sorted(self.duplicate_stops.active.values(), key=lambda alert: alert.symbol)
+
+    async def preview_manual_stop_binding(
+        self,
+        alert: DuplicateStopAlert,
+    ) -> tuple[RestingOrder, ...]:
+        return await self.duplicate_stops.preview_manual_binding(alert)
+
+    async def confirm_manual_stop_binding(
+        self,
+        alert: DuplicateStopAlert,
+        approved: tuple[RestingOrder, ...],
+        *,
+        operator: str,
+    ) -> str:
+        async with self._signoff_lock:
+            return await self.duplicate_stops.confirm_manual_binding(alert, approved, operator)
 
     async def resolve_duplicate_stop(
         self,
@@ -4414,7 +4481,9 @@ class OMS:
                 recheck=recheck,
             )
 
-    async def check_resting_orders(self) -> list[SymbolOrderDivergence]:
+    async def check_resting_orders(
+        self, *, allow_orphan_cancel: bool = True
+    ) -> list[SymbolOrderDivergence]:
         """Orders resting at the broker that the book cannot justify (M141).
 
         The counterpart to `check_reconciliation`, and the question nothing was
@@ -4553,7 +4622,12 @@ class OMS:
                 # stop from a real long - the failure `verify_position_stops`
                 # exists to shout about.
                 continue
-            if self.settings is None or not self.settings.resting_order_cancel_enabled:
+            if (
+                not allow_orphan_cancel
+                or self.settings is None
+                or not self.settings.resting_order_cancel_enabled
+                or any(leg.account and leg.owner_client_id == 0 for leg in divergence.legs)
+            ):
                 # Off by default (M141, item 23). This is the ONLY code path
                 # that acts on the broker rather than just reporting on it, so
                 # it stays inert until an operator has explicitly turned it on

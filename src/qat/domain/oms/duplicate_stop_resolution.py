@@ -235,7 +235,7 @@ class DuplicateStopResolution:
                 if result == "uncertain"
                 else "Cancellation outcome needs a recheck."
             )
-        elif result in {"confirmed", "condition-cleared"}:
+        elif result in {"confirmed", "condition-cleared", "condition-cleared-no-working-sells"}:
             self.pending.pop(symbol, None)
             self.pending_kept.pop(symbol, None)
             alert = self.active.pop(symbol, None)
@@ -247,6 +247,8 @@ class DuplicateStopResolution:
         elif result == "more-stops":
             self.pending.pop(symbol, None)
             self.pending_kept.pop(symbol, None)
+            self.notices[symbol] = event["message"]
+        elif result == "binding-uncertain":
             self.notices[symbol] = event["message"]
         elif result == "refused":
             self.notices[symbol] = event["message"]
@@ -385,41 +387,47 @@ class DuplicateStopResolution:
             return set()
         releasable = set()
         for symbol, alert, stops in candidates:
+            if closed.get(symbol) is alert and self.closed.get(symbol) is alert:
+                result = "quarantine-cleared"
+            elif self.active.get(symbol) is alert and symbol not in self.pending:
+                result = "condition-cleared"
+            else:
+                continue
+
             rows = [pos for pos in positions if pos.symbol == symbol]
-            if len(rows) != 1:
-                continue
-            pos = rows[0]
-            if (
-                not pos.qat_holding
-                or not pos.account
-                or pos.con_id <= 0
-                or not math.isfinite(pos.quantity)
-                or pos.quantity < 0
-                or not any(self._same_holding(order, pos) for order in alert.stops)
-            ):
-                continue
-            if any(
-                not self._same_holding(stop, pos)
-                or stop.status not in _CONFIRMED_WORKING
-                or not math.isfinite(stop.quantity)
-                or stop.quantity <= 0
-                or stop.quantity > pos.quantity + _TOLERANCE
-                for stop in stops
-            ):
-                continue
-            result = (
-                "quarantine-cleared"
-                if closed.get(symbol) is alert and self.closed.get(symbol) is alert
-                else (
-                    "condition-cleared"
-                    if self.active.get(symbol) is alert and symbol not in self.pending
-                    else None
-                )
-            )
-            if result is None:
-                continue
             symbol_orders = [order for order in orders if order.symbol == symbol]
-            if result == "quarantine-cleared" and unjustified_resting_risk(symbol_orders, [pos]):
+            holding = None
+            if not rows:
+                if any(
+                    order.side.lower() == "sell" and order.status not in TERMINAL_STATUSES
+                    for order in symbol_orders
+                ):
+                    continue
+                if result == "condition-cleared":
+                    result = "condition-cleared-no-working-sells"
+            elif len(rows) == 1:
+                pos = rows[0]
+                if (
+                    not pos.qat_holding
+                    or not pos.account
+                    or pos.con_id <= 0
+                    or not math.isfinite(pos.quantity)
+                    or pos.quantity < 0
+                    or not any(self._same_holding(order, pos) for order in alert.stops)
+                    or any(
+                        not self._same_holding(stop, pos)
+                        or stop.status not in _CONFIRMED_WORKING
+                        or not math.isfinite(stop.quantity)
+                        or stop.quantity <= 0
+                        or stop.quantity > pos.quantity + _TOLERANCE
+                        for stop in stops
+                    )
+                ):
+                    continue
+                holding = asdict(pos)
+            else:
+                continue
+            if result == "quarantine-cleared" and unjustified_resting_risk(symbol_orders, rows):
                 continue
             try:
                 self._append(
@@ -428,8 +436,8 @@ class DuplicateStopResolution:
                         "operator": "same-session order reconciler",
                         "after": {
                             "session": session,
-                            "holding": asdict(pos),
-                            "orders": [asdict(order) for order in orders if order.symbol == symbol],
+                            "holding": holding,
+                            "orders": [asdict(order) for order in symbol_orders],
                         },
                     }
                 )
@@ -580,6 +588,75 @@ class DuplicateStopResolution:
         raise SelectedStopRefused(
             "Broker evidence did not confirm every cancel and one covering stop."
         )
+
+    async def preview_manual_binding(self, alert: DuplicateStopAlert) -> tuple[RestingOrder, ...]:
+        read = getattr(self.broker, "preview_manual_binding", None)
+        if self.active.get(alert.symbol) != alert or not callable(read):
+            raise SelectedStopRefused(
+                "A current alert and an IBKR manual binding inventory are required."
+            )
+        orders: tuple[RestingOrder, ...] = await read()
+        shown = {order.perm_id for order in alert.orders if not order.broker_order_id}
+        if not shown.intersection(order.perm_id for order in orders):
+            raise SelectedStopRefused(
+                "IBKR did not identify a bindable order. Mobile, Client Portal, and IBKR Desktop "
+                "manual binding is not documented. "
+                "https://www.interactivebrokers.com/docs/tws-api/doc/order-management/open-orders"
+            )
+        return orders
+
+    async def confirm_manual_binding(
+        self,
+        alert: DuplicateStopAlert,
+        approved: tuple[RestingOrder, ...],
+        operator: str,
+    ) -> str:
+        event = {
+            **self._event(alert, "binding-authorized"),
+            "operator": operator.strip(),
+            "resolution_id": uuid4().hex,
+            "scope": [asdict(order) for order in approved],
+        }
+        started = False
+
+        def authorize() -> None:
+            nonlocal started
+            self._append(event)
+            started = True
+
+        try:
+            bind = getattr(self.broker, "bind_manual_orders", None)
+            if not operator.strip() or not approved or not callable(bind):
+                raise SelectedStopRefused(
+                    "An attributed binding decision and a shown scope are required."
+                )
+            if self.active.get(alert.symbol) != alert or alert.symbol in self.pending:
+                raise SelectedStopRefused("The alert changed or has an unresolved cancellation.")
+            async with asyncio.timeout(self.timeout):
+                bound = await bind(approved, authorize)
+            self._append(
+                {**event, "result": "binding-confirmed", "after": [asdict(row) for row in bound]}
+            )
+        except asyncio.CancelledError:
+            if started:
+                self._binding_uncertain(event, alert.symbol)
+            raise
+        except Exception as exc:
+            if started:
+                return self._binding_uncertain(event, alert.symbol)
+            message = str(exc) or "The binding could not be started."
+            self._append({**event, "result": "binding-refused", "message": message})
+            return message
+        return "Manual orders were bound. Review the updated alert before any cancellation."
+
+    def _binding_uncertain(self, event: dict[str, Any], symbol: str) -> str:
+        message = f"IBKR did not confirm the manual binding scope for {symbol}. No cancel was sent."
+        self.notices[symbol] = message
+        try:
+            self.kill_switch.trip(message)
+        finally:
+            self._append({**event, "result": "binding-uncertain", "message": message})
+        return message
 
     async def resolve(
         self,
