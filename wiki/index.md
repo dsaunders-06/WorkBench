@@ -13,3 +13,5 @@
 - 13 December 2026 — [Operator path for an omitted flat holding](../docs/reviews/a02-flat-position-operator-path.md)
 - 13 December 2026 — [IBKR ownership for individual protective cancellations](architecture.md#ibkr-ownership-for-individual-protective-cancellations)
 - 13 December 2026 — [A02 decision-only operations and broker approval gates](architecture.md#a02-decision-only-operations)
+
+- 13 December 2026 — [Legacy exit recovery, Flex and paper fixture cleanup](architecture.md#legacy-exit-recovery-and-paper-fixture-cleanup)

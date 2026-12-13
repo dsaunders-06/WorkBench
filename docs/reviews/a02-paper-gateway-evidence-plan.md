@@ -22,7 +22,7 @@ Request A was approved for and run at 0e8ab69. The retry passed. [Request A revi
 
 ## Request B — A02 paper Gateway explicit-zero evidence
 
-**Pending a separate DS approval.** QAT runs the scripted API variant while trading is suspended. There is one paper Gateway login and no TWS ticket, second username, or manual file step for DS. The script pins the same paper account and Gateway at `127.0.0.1:4002`. It uses API client ID 100 on that login. The QAT app stays closed.
+**Approved only at `44db35e675bd1a7da5cacc8b528a823599e65fb9`.** DS authorized one scheduled resumption of this chat at 10:20 Sydney time on 14 December 2026. The run window is 10:15 through 15:45 Sydney time on an ASX trading day on or after 14 December. QAT must record continuous trading, a current BHP.AX trading status without a halt, the exact clean checkout, and that the agent entered the initial fixture `APPROVE` under this approval. If the session, account, starting book or any fill differs, stop. After any send, there is no retry or extra order. Capture the live book read-only and promptly report the last verified holding and every working broker order. The authorization pins the earlier script and does not include the revised cleanup. QAT runs the scripted API variant while trading is suspended. There is one paper Gateway login and no TWS ticket, second username, or manual file step for DS. The script pins the same paper account and Gateway at `127.0.0.1:4002`. It uses API client ID 100 on that login. The QAT app stays closed.
 
 | Sequence | Symbol | Side | Quantity | Type | API client |
 | --- | --- | --- | ---: | --- | ---: |
@@ -47,8 +47,11 @@ Command QAT will use after approval, with a fresh private destination and the ex
 | 2 | BHP.AX | Sell | 20 shares | Keeper stop, DAY | 100 |
 | 3 | BHP.AX | Sell | 20 shares | Extra stop, OCA with the target | 101 |
 | 4 | BHP.AX | Sell | 20 shares | Extra limit target, OCA with the stop | 101 |
+| Optional close | BHP.AX | Sell | Verified fixture holding up to 20 shares | Market, DAY, after DS confirms | 100 |
 
-The extra group temporarily adds sell exposure. QAT proceeds only after the named approval and an affirmative fixture decision. It verifies the 20-share holding and the working keeper, submits the extra group, disconnects its originating fixture client, and presents the stop and target for cancellation together. If DS confirms, QAT resolves the two listed orders through their originating client ID and verifies the remaining protected holding. The successful end state is long 20 BHP.AX with only the keeper. There is no automated cleanup order in this approval. An incomplete fill, unexpected order, unsafe session, or unverified cancellation pauses the workflow and records the last available evidence. QAT performs any separately approved follow-up.
+The extra group temporarily adds sell exposure. QAT proceeds only after the named approval and an affirmative fixture decision. It verifies the 20-share holding and the working keeper, submits the extra group, disconnects its originating fixture client, and presents the stop and target for cancellation together. If DS confirms, QAT resolves the two listed orders through their originating client ID and verifies the remaining protected holding. After the linked resolution, QAT verifies the 20-share holding and the keeper and offers DS a final close decision. If DS confirms against the live keeper ID, QAT rechecks the book, cancels that keeper and verifies the cancellation before selling the verified paper holding at market once. Both parentless OCA orders transmit individually. [IBKR order placement](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order)
+
+When a revised fixture exits after a send, QAT uses each originating client to cancel and verify every remaining fixture order. For C it preserves the keeper only when the broker confirms it working and unfilled at the approved price, sized for the entire verified holding. A larger or invalid keeper is cancelled and verified. QAT reports any uncovered holding and immediately offers DS a close. The script offers the close before 15:45 Sydney time because the keeper is a DAY order. A declined close leaves the verified keeper in place until its DAY expiry. If safe identity or terminal evidence is unavailable, QAT records uncertainty and the final book. It does not retry a market order, resize a stop, or submit a replacement without a new decision. [IBKR cancellation ownership](https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order)
 
 Command QAT will use after approval, with the approved prices and a fresh private destination:
 
@@ -58,4 +61,9 @@ Command QAT will use after approval, with the approved prices and a fresh privat
 
 The scripted fixture proves originating positive client-ID cancellation. It cannot create an unbound manual order through the TWS API. The client-0 binding results therefore remain offline evidence until a separately reviewed paper fixture already contains eligible manual orders. DS is not asked to create those orders manually.
 
-QAT writes the request results outside Git, including the commit, operator decisions, order intents, permanent IDs and before/after broker captures. Neither scripted variant is approved. No evidence request authorizes watchdog restoration.
+QAT writes the request results outside Git, including the commit, operator decisions, order intents, permanent IDs and before/after broker captures. The revised script has no live approval. Request C is unapproved. No evidence request authorizes watchdog restoration.
+
+
+## 13 December 2026 checkpoint
+
+The working `exit_recovery.json` was read with no writes. It contained zero plans and therefore zero plans without capture details. No credential or order evidence was copied into Git. The one-time Request B resumption was created and verified active. The dedicated checkout was clean at the exact approved SHA. No broker contact or market-status claim was made ahead of the authorized window.

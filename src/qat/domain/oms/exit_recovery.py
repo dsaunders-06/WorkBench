@@ -10,6 +10,7 @@ import json
 import math
 import os
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -45,8 +46,11 @@ class ExitRecoveryStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.plans: dict[str, ExitRecovery] = {}
+        self._loaded_at: datetime | None = None
         if path.exists():
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            with path.open(encoding="utf-8") as handle:
+                raw = json.load(handle)
+                self._loaded_at = datetime.fromtimestamp(os.fstat(handle.fileno()).st_mtime, UTC)
             for symbol, data in raw.items():
                 if "permitted_order_refs" in data:
                     data = {**data, "permitted_order_refs": tuple(data["permitted_order_refs"])}
@@ -75,6 +79,11 @@ class ExitRecoveryStore:
                 ):
                     raise ValueError("invalid exit recovery record")
                 self.plans[symbol] = plan
+
+    def legacy_snapshot_time(self) -> datetime:
+        # The snapshot can be newer than any individual plan in it. Preserve
+        # the loaded version across unrelated plan changes in this process.
+        return self._loaded_at or datetime.fromtimestamp(self.path.stat().st_mtime, UTC)
 
     def _save(self, plans: dict[str, ExitRecovery]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -1478,3 +1478,44 @@ async def test_a02_flat_clearance_requires_same_session_completed_position(
     assert broker.sent == []
     assert broker.cancelled == []
     assert oms.kill_switch.tripped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [ValueError("holding changed"), TimeoutError("capture timed out")]
+)
+async def test_sign_off_rejects_and_runs_protection_recovery_when_capture_fails(
+    tmp_path, monkeypatch, failure
+):
+    from unittest.mock import AsyncMock
+
+    broker = ExitBroker()
+    oms = make_oms(broker, tmp_path)
+    order = await oms.submit_exit_order("AAA", 100.0, 100.0)
+    monkeypatch.setattr(oms, "_release_protective_legs", AsyncMock(return_value=True))
+    monkeypatch.setattr(oms, "_capture_exit_plan", AsyncMock(side_effect=failure))
+    recover = AsyncMock()
+    monkeypatch.setattr(oms, "_recover_exit_protection_locked", recover)
+
+    result = await oms.sign_off(order.order_id, "DS")
+    assert result.status == "rejected"
+    recover.assert_awaited_once_with("AAA")
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+async def test_capture_qualifies_an_omitted_position_row_before_saving_intent(tmp_path):
+    from unittest.mock import AsyncMock
+
+    broker = ExitBroker()
+    broker.requires_execution_history = True
+    broker.legs = []
+    broker.positions = AsyncMock(side_effect=[[Position("AAA", 100.0, 100.0)], []])
+    broker.recovery_identity = AsyncMock(return_value=("DU123", 800))
+    oms = make_oms(broker, tmp_path)
+
+    assert await oms._release_protective_legs("AAA", 100.0, "manual_close")
+    plan = ExitRecoveryStore(tmp_path / "exit_recovery.json").plans["AAA"]
+    assert (plan.capture_account, plan.capture_con_id) == ("DU123", 800)
+    assert plan.captured_at
+    broker.recovery_identity.assert_awaited_once_with("AAA")

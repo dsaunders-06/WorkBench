@@ -41,6 +41,12 @@ from PySide6.QtWidgets import (
 
 from qat import env_file, security
 from qat.config import Settings
+from qat.data.broker.flex_recovery import (
+    FlexConfiguration,
+    load_flex_configuration,
+    save_flex_configuration,
+    test_flex_query,
+)
 from qat.domain.ai_advisory.llm_engine import LocalEngine, normalize_openai_base_url
 from qat.paths import app_dir, env_path
 from qat.presentation import theme
@@ -267,6 +273,7 @@ class SettingsScreen(QWidget):
         outer.addWidget(self.section_tabs, stretch=1)
 
         basic_layout.addWidget(self._build_group())
+        basic_layout.addWidget(self._build_flex_group())
         basic_layout.addWidget(self._build_interface_group(settings))
 
         ai_group = QGroupBox("AI Provider")
@@ -444,6 +451,75 @@ class SettingsScreen(QWidget):
         # created first.
         self._tracked = self._build_tracked_fields()
         self._baseline = self._snapshot()
+
+    def _build_flex_group(self) -> QGroupBox:
+        group = QGroupBox("IBKR Flex recovery evidence")
+        form = QFormLayout(group)
+        self.flex_token = QLineEdit()
+        self.flex_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.flex_token.setPlaceholderText("Leave blank to keep the stored token")
+        self.flex_query_id = QLineEdit()
+        self.flex_timezone = QLineEdit()
+        self.flex_status = QLabel()
+        self.flex_status.setWordWrap(True)
+        try:
+            config = load_flex_configuration()
+            self.flex_query_id.setText(config.query_id)
+            self.flex_timezone.setText(config.timezone)
+        except Exception:
+            self.flex_status.setText("The saved Flex settings could not be loaded.")
+        form.addRow("Flex token", self.flex_token)
+        form.addRow("Activity query ID", self.flex_query_id)
+        form.addRow("Report timezone", self.flex_timezone)
+        help_text = QLabel(
+            'IBKR requires a one-time <a href="https://www.interactivebrokers.com/docs/web-api/'
+            'flex-web-service/client-portal-configuration">Client Portal query and token setup</a>.'
+        )
+        help_text.setOpenExternalLinks(True)
+        help_text.setWordWrap(True)
+        form.addRow(help_text)
+        self.flex_save = QPushButton("Save Flex settings to keyring")
+        self.flex_test = QPushButton("Test read-only Flex query")
+        self.flex_save.clicked.connect(self._save_flex)
+        self.flex_test.clicked.connect(lambda: asyncio.ensure_future(self._test_flex()))
+        form.addRow(self.flex_save, self.flex_test)
+        form.addRow(self.flex_status)
+        return group
+
+    def _flex_configuration(self) -> FlexConfiguration:
+        token = self.flex_token.text().strip()
+        if not token:
+            token = load_flex_configuration().token
+        return FlexConfiguration(
+            token, self.flex_query_id.text().strip(), self.flex_timezone.text().strip()
+        )
+
+    def _save_flex(self) -> None:
+        try:
+            save_flex_configuration(self._flex_configuration())
+        except ValueError as exc:
+            self.flex_status.setText(str(exc))
+        except Exception:
+            self.flex_status.setText(
+                "The operating system keyring could not save the Flex settings."
+            )
+        else:
+            self.flex_token.clear()
+            self.flex_status.setText("Flex settings saved in the operating system keyring.")
+
+    async def _test_flex(self) -> None:
+        self.flex_test.setEnabled(False)
+        self.flex_status.setText("Reading the configured account's Flex report…")
+        try:
+            await test_flex_query(self._flex_configuration(), self.runtime.settings.ibkr_account_id)
+        except ValueError as exc:
+            self.flex_status.setText(str(exc))
+        except Exception:
+            self.flex_status.setText("The Flex report could not be verified.")
+        else:
+            self.flex_status.setText("Flex report verified for the configured account.")
+        finally:
+            self.flex_test.setEnabled(True)
 
     def _build_group(self) -> QGroupBox:
         """Which build is this, so "am I running the latest?" is answerable.

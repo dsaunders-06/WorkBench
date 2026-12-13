@@ -130,3 +130,10 @@ IBKR documents TWS-created manual orders. Published documentation does not estab
 QAT anchors new exit recovery plans to the broker account, contract, and capture time. The closed-position review reconciles execution IDs and quantities, proves the order book is clear in the same session, uses pre-authorized Flex history when needed, and presents the evidence for an attributed clearance decision. [Closed exit recovery](../docs/reviews/a02-flat-position-operator-path.md)
 
 Request A succeeded on its approved retry. B and C are separately named scripted paper workflows that perform the API steps after DS decisions. Neither has been approved or run. [Request A review](../docs/reviews/a02-request-a-0e8ab69.md) · [Paper evidence runbook](../docs/reviews/a02-paper-gateway-evidence-plan.md)
+
+
+### Legacy exit recovery and paper fixture cleanup
+
+New broker exit plans attach the account, qualified contract and capture time even when the position row disappears between reads. A capture error rejects the exit and runs protection recovery. Legacy reviews qualify the symbol, use the configured account, and display the exact surviving timestamp source and weaker attribution. QAT uses TWS executions first and reads the OS-keyring Flex configuration only when the API evidence cannot reconcile the plan. The Flex settings test is read-only. [Closed exit recovery](../docs/reviews/a02-flat-position-operator-path.md)
+
+The revised paper fixture cancels unconfirmed orders only through the owning client and records the terminal evidence and final book. For Request C, a keeper may survive only when it is confirmed working, unfilled, correctly priced and sized to the verified long holding. Any close using live order IDs requires a fresh DS decision. Request B's separate approval remains fixed to its exact clean checkout. [Paper evidence runbook](../docs/reviews/a02-paper-gateway-evidence-plan.md)

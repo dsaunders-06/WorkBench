@@ -2011,8 +2011,11 @@ class OMS:
                             )
                         )
                     self._exit_recovery.stage(order.symbol, "uncertain")
-                except OSError:
+                except Exception as exc:
                     order.status = "rejected"
+                    self._record(
+                        order, "rejected", f"exit recovery capture failed: {exc}", operator
+                    )
                     await self._recover_exit_protection_locked(order.symbol)
                     return order
 
@@ -4407,17 +4410,27 @@ class OMS:
             return plan
         positions = [row for row in await self._qat_positions() if row.symbol == plan.symbol]
         self._require_open_order_session(session)
-        if len(positions) == 1 and positions[0].account and positions[0].con_id > 0:
-            row = positions[0]
-            if not math.isclose(row.quantity, plan.quantity, rel_tol=0, abs_tol=_POSITION_EPSILON):
-                raise ValueError("The broker holding changed during recovery capture.")
-            return replace(
-                plan,
-                capture_account=row.account,
-                capture_con_id=row.con_id,
-                captured_at=self._now().isoformat(),
-            )
-        return plan
+        if len(positions) > 1:
+            raise ValueError("The broker returned multiple holdings for the recovery symbol.")
+        row = positions[0] if positions else None
+        if row is not None and not math.isclose(
+            row.quantity, plan.quantity, rel_tol=0, abs_tol=_POSITION_EPSILON
+        ):
+            raise ValueError("The broker holding changed during recovery capture.")
+        if row is not None and row.account and row.con_id > 0:
+            account, con_id = row.identity
+        else:
+            resolve = getattr(self.broker, "recovery_identity", None)
+            if not callable(resolve):
+                raise ValueError("The broker cannot qualify the recovery account and contract.")
+            account, con_id = await resolve(plan.symbol)
+        self._require_open_order_session(session)
+        return replace(
+            plan,
+            capture_account=account,
+            capture_con_id=con_id,
+            captured_at=self._now().isoformat(),
+        )
 
     def closed_recovery_symbols(self) -> list[str]:
         return sorted(self._exit_recovery.plans) if self._exit_recovery is not None else []

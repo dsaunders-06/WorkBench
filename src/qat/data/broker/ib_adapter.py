@@ -1298,6 +1298,21 @@ class IBAdapter:
             symbol, operator=configured, ds_approval_ref=ds_approval_ref.strip()
         )
 
+    async def recovery_identity(self, symbol: str) -> tuple[str, int]:
+        account = self.settings.ibkr_account_id
+        if not account:
+            raise ValueError("Configure the recovery account before qualifying an exit plan.")
+        session = self.open_order_session()
+        self._require_open_order_sync(session=session)
+        self._require_managed_account()
+        contract = await self._qualified_contract(symbol)
+        self._require_open_order_sync(session=session)
+        self._require_managed_account()
+        con_id = int(getattr(contract, "conId", 0) or 0)
+        if con_id <= 0:
+            raise ValueError(f"IBKR could not qualify the recovery contract for {symbol}.")
+        return account, con_id
+
     async def closing_executions(self, plan: ExitRecovery) -> list[ClosingExecution]:
         request = getattr(self.ib_client, "reqExecutionsAsync", None)
         if not callable(request) or plan.capture_account != self.settings.ibkr_account_id:

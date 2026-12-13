@@ -7,11 +7,11 @@ import json
 import math
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
 
 from qat.data.broker.adapter import BrokerAdapter, Position, RestingOrder
+from qat.domain.decision_journal import JOURNAL_FILENAME, DecisionJournal
 from qat.domain.oms.exit_recovery import ExitRecovery, ExitRecoveryStore
 from qat.domain.oms.resting_orders import TERMINAL_STATUSES
 
@@ -35,6 +35,11 @@ class ClosedExitProof:
     completed_orders: tuple[RestingOrder, ...]
     executions: tuple[ClosingExecution, ...]
     source: str
+    account: str
+    con_id: int
+    window_start: str
+    window_source: str
+    weaker_attribution: bool
 
 
 class ClosedRecoveryReview:
@@ -130,15 +135,33 @@ class ClosedRecoveryReview:
             raise ValueError("The closing execution history contains revisions.")
         return ordered
 
+    def _legacy_window(self, plan: ExitRecovery) -> tuple[datetime, str]:
+        if plan.captured_at:
+            return datetime.fromisoformat(plan.captured_at), "saved plan capture time"
+        ids = {plan.approval_order_id, plan.replacement_app_order_id} - {None, ""}
+        journal = DecisionJournal(self.store.path.parent)
+        candidates = []
+        for row in journal.entries() if ids else []:
+            order_id = row.get("order_id")
+            if row.get("symbol") != plan.symbol or order_id not in ids:
+                continue
+            try:
+                stamp = datetime.fromisoformat(row.get("timestamp") or "")
+            except (TypeError, ValueError):
+                continue
+            if stamp.utcoffset() is not None:
+                candidates.append((stamp, f"{JOURNAL_FILENAME} ({order_id})"))
+        if candidates:
+            return min(candidates)
+        return self.store.legacy_snapshot_time(), "exit_recovery.json snapshot last-write time"
+
     async def collect(self, symbol: str) -> ClosedExitProof:
         plan = self.store.plans.get(symbol)
         if plan is None:
             raise ValueError("There is no exit recovery plan for this symbol.")
-        if not plan.capture_account or plan.capture_con_id <= 0 or not plan.captured_at:
-            raise ValueError(
-                "The saved plan has no attributable account, contract and capture time."
-            )
-        since = datetime.fromisoformat(plan.captured_at)
+        stored = plan
+        weaker = not plan.capture_account or plan.capture_con_id <= 0 or not plan.captured_at
+        since, window_source = self._legacy_window(plan)
         now = self.clock()
         if since.utcoffset() is None or now.utcoffset() is None or since > now:
             raise ValueError("The plan's capture time cannot be verified.")
@@ -153,16 +176,39 @@ class ClosedRecoveryReview:
         ):
             raise ValueError("The broker cannot provide correlated terminal orders and executions.")
         async with asyncio.timeout(self.timeout):
+            if weaker:
+                resolve = getattr(self.broker, "recovery_identity", None)
+                if not callable(resolve):
+                    raise ValueError(
+                        "The broker cannot qualify the account and contract for this plan."
+                    )
+                account, con_id = await resolve(plan.symbol)
+                if (
+                    not account
+                    or con_id <= 0
+                    or plan.capture_account not in {"", account}
+                    or plan.capture_con_id not in {0, con_id}
+                ):
+                    raise ValueError(
+                        "The qualified recovery account or contract conflicts with the plan."
+                    )
+                plan = replace(
+                    plan,
+                    capture_account=account,
+                    capture_con_id=con_id,
+                    captured_at=since.isoformat(),
+                )
             await self._verify_book(plan, session)
             completed: list[RestingOrder] = await completed_read()
             recent: list[ClosingExecution] = await execution_read(plan)
             fills = self._closing_fills(plan, recent, since, now)
-            history = (
-                since.astimezone(ZoneInfo("Australia/Sydney")).date()
-                != now.astimezone(ZoneInfo("Australia/Sydney")).date()
+            current_quantity = sum(row.quantity for row in fills)
+            if current_quantity > plan.quantity + 1e-6:
+                raise ValueError("Attributed closing fills exceed the captured position.")
+            terminal_ids = {row.perm_id for row in completed}
+            history = current_quantity < plan.quantity - 1e-6 or any(
+                fill.perm_id <= 0 or fill.perm_id not in terminal_ids for fill in fills
             )
-            if sum(row.quantity for row in fills) < plan.quantity - 1e-6:
-                history = True
             archived: list[ClosingExecution] = []
             if history:
                 archived = await self.flex(plan, now)
@@ -174,6 +220,7 @@ class ClosedRecoveryReview:
                 abs_tol=1e-6,
             ):
                 raise ValueError("Attributed closing fills do not equal the captured position.")
+            archived_ids = {row.execution_id for row in archived}
             by_perm: dict[int, float] = {}
             for fill in fills:
                 if fill.perm_id > 0:
@@ -186,7 +233,11 @@ class ClosedRecoveryReview:
                 if not terminal and history:
                     # Old completed orders can be beyond TWS retention. Only
                     # account-scoped Flex history can supply that old execution.
-                    if any(fill.perm_id == perm_id and fill in archived for fill in fills):
+                    if all(
+                        fill.execution_id in archived_ids
+                        for fill in fills
+                        if fill.perm_id == perm_id
+                    ):
                         continue
                     raise ValueError("A recent closing order has no completed broker record.")
                 if (
@@ -208,15 +259,20 @@ class ClosedRecoveryReview:
                     )
                 relevant.append(terminal[0])
             seen = await self._verify_book(plan, session)
-        if self.store.plans.get(symbol) != plan:
+        if self.store.plans.get(symbol) != stored:
             raise ValueError("The saved plan changed during the recovery review.")
         return ClosedExitProof(
-            plan,
+            stored,
             session,
             seen,
             tuple(sorted(relevant, key=lambda row: row.perm_id)),
             fills,
             "Flex and TWS API" if history else "TWS API",
+            plan.capture_account,
+            plan.capture_con_id,
+            since.isoformat(),
+            window_source,
+            weaker,
         )
 
     def _append(self, operator: str, proof: ClosedExitProof, result: str) -> None:

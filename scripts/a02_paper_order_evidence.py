@@ -11,12 +11,13 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
-from ib_async import IB, LimitOrder, MarketOrder, Order, Stock, StopOrder
+from ib_async import IB, LimitOrder, MarketOrder, Order, Stock, StopOrder, Trade
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
@@ -46,6 +47,9 @@ APPROVALS = {
 }
 CONTROLLER, ORIGIN = 100, 101
 _STABLE = {"Submitted", "PreSubmitted"}
+_TERMINAL = {"Filled", "Cancelled", "ApiCancelled"}
+_CLOSE_CUTOFF = time(15, 45)
+_SYDNEY = ZoneInfo("Australia/Sydney")
 
 
 async def run_explicit_zero(fixture: Any) -> None:
@@ -81,7 +85,12 @@ class PaperOrders:
         self.sale: set[str] = set()
         self.reference = 0.0
         self.keeper_id = 0
-        self.last_quantity: int | None = None
+        self.keeper_price = 0.0
+        self.keeper_order: Order | None = None
+        self.issued: list[tuple[IB, int, Order]] = []
+        self.connection_generation: dict[int, int] = {}
+        self.issued_generation: dict[str, int] = {}
+        self.last_quantity: float | None = None
         self.origin: IB | None = None
 
     @staticmethod
@@ -100,6 +109,7 @@ class PaperOrders:
             raiseSyncErrors=True,
         )
         self.require_account(client)
+        self.connection_generation[client_id] = self.connection_generation.get(client_id, 0) + 1
 
     async def reopen(self) -> None:
         self.client.disconnect()
@@ -139,7 +149,7 @@ class PaperOrders:
                 if (
                     market
                     and row.status == "Filled"
-                    and row.filled == QUANTITY
+                    and row.filled == trade.order.totalQuantity
                     and trade.order.permId
                 ):
                     if trade.order.action == "BUY":
@@ -155,22 +165,36 @@ class PaperOrders:
                     )
                 await asyncio.sleep(0.1)
 
-    def _place(self, client: IB, order: Order) -> Any:
+    def _place(self, client: IB, order: Order, *, close: bool = False) -> Trade:
         self.require_account(client)
         session = session_for("ASX")
         if session.trading_state != "continuous" or (session.seconds_to_close or 0) < 120:
             raise ValueError("A continuous ASX session with two minutes remaining is required.")
         if (
             order.account != ACCOUNT
-            or order.totalQuantity != QUANTITY
+            or (not close and order.totalQuantity != QUANTITY)
+            or (
+                close
+                and not (
+                    order.action == "SELL"
+                    and order.orderType == "MKT"
+                    and 0 < order.totalQuantity <= QUANTITY
+                )
+            )
             or order.action not in {"BUY", "SELL"}
             or order.orderType not in {"MKT", "STP", "LMT"}
         ):
             raise ValueError("The proposed order is outside the approved paper fixture.")
+        owner_id = client.client.clientId
+        order.clientId = owner_id
+        order.orderId = client.client.getReqId()
+        generation = self.connection_generation.get(owner_id, 0)
         self.write(
             "order-intent",
             {
-                "client_id": client.client.clientId,
+                "client_id": owner_id,
+                "order_id": order.orderId,
+                "order_ref": order.orderRef,
                 "con_id": self.contract.conId,
                 "side": order.action,
                 "type": order.orderType,
@@ -184,6 +208,8 @@ class PaperOrders:
                 "transmit": order.transmit,
             },
         )
+        self.issued_generation[order.orderRef] = generation
+        self.issued.append((client, owner_id, order))
         trade = client.placeOrder(self.contract, order)
         self.write("order-issued", {"order_id": trade.order.orderId, "order_ref": order.orderRef})
         return trade
@@ -222,6 +248,8 @@ class PaperOrders:
         if not 0 < price < min(self.reference, bid):
             raise ValueError("The approved keeper price is not below the paper entry price.")
         order = StopOrder("SELL", QUANTITY, price, account=ACCOUNT, tif="DAY", orderRef=uuid4().hex)
+        self.keeper_order = order
+        self.keeper_price = price
         self.keeper_id = await self._wait(self._place(self.client, order), market=False)
         self.write("keeper-confirmed", self.keeper_id)
         return self.keeper_id
@@ -255,9 +283,7 @@ class PaperOrders:
                     "The approved stop and target do not surround the current paper quote."
                 )
             opts = dict(account=ACCOUNT, tif="DAY", ocaGroup=uuid4().hex, ocaType=1)
-            stop = StopOrder(
-                "SELL", QUANTITY, stop_price, **opts, transmit=False, orderRef=uuid4().hex
-            )
+            stop = StopOrder("SELL", QUANTITY, stop_price, **opts, orderRef=uuid4().hex)
             target = LimitOrder("SELL", QUANTITY, target_price, **opts, orderRef=uuid4().hex)
             first = self._place(self.origin, stop)
             last = self._place(self.origin, target)
@@ -300,6 +326,15 @@ class PaperOrders:
         decision = await asyncio.to_thread(
             input, f"Paper orders {preview}. Cancel {selected} and keep {keeper}? Type CONFIRM: "
         )
+        self.write(
+            "resolution-decision",
+            {
+                "operator": "DS",
+                "confirmed": decision == "CONFIRM",
+                "cancel": selected,
+                "keep": keeper,
+            },
+        )
         if decision != "CONFIRM":
             raise ValueError("DS deferred the linked cancellation.")
         result = await oms.resolve_duplicate_stop(
@@ -312,8 +347,237 @@ class PaperOrders:
         if oms.duplicate_stop_alerts():
             raise ValueError("QAT did not confirm the linked cancellation. No order was retried.")
 
+    async def _ensure_connected(self, client: IB, owner: int) -> None:
+        if not client.isConnected():
+            await self._connect(client, owner)
+        self.require_account(client)
+        if client.client.clientId != owner:
+            raise ValueError("The fixture owning client ID could not be verified.")
+
+    def _is_issued_trade(
+        self, trade: Trade, owner: int, order: Order, *, terminal: bool = False
+    ) -> bool:
+        observed = trade.order
+        return (
+            trade.contract.conId == self.contract.conId
+            and observed.account == ACCOUNT
+            # IBKR completedOrder can omit the API order and client IDs.
+            # The account, contract, unique orderRef and permId survive.
+            and (observed.permId > 0 if terminal else observed.clientId == owner)
+            and bool(order.orderRef)
+            and observed.orderRef == order.orderRef
+            and (not order.permId or order.permId == observed.permId)
+        )
+
+    async def _order_evidence(
+        self, client: IB, owner: int, order: Order
+    ) -> tuple[Trade | None, Trade | None]:
+        await self._ensure_connected(client, owner)
+        working = await asyncio.wait_for(client.reqAllOpenOrdersAsync(), 4)
+        completed = await asyncio.wait_for(client.reqCompletedOrdersAsync(False), 4)
+        self.require_account(client)
+        matches = [row for row in working if self._is_issued_trade(row, owner, order)]
+        terminals = [
+            row
+            for row in completed
+            if self._is_issued_trade(row, owner, order, terminal=True)
+            and row.orderStatus.status in _TERMINAL
+        ]
+        if len(matches) > 1 or len(terminals) > 1 or (matches and terminals):
+            raise ValueError("Conflicting broker evidence for the fixture order.")
+        return next(iter(matches), None), next(iter(terminals), None)
+
+    async def _cancel_fixture_order(self, client: IB, owner: int, order: Order) -> bool:
+        ident = {"client": owner, "order_id": order.orderId, "order_ref": order.orderRef}
+        try:
+            working, terminal = await self._order_evidence(client, owner, order)
+            if terminal is None:
+                if working is None:
+                    # A send can lose its acknowledgement. The reserved ID
+                    # belongs to this fixture only in the original connection.
+                    if self.issued_generation[order.orderRef] != self.connection_generation.get(
+                        owner, 0
+                    ):
+                        raise ValueError("No correlated working order was found after reconnect.")
+                    self.write(
+                        "cancel-intent", {**ident, "basis": "reserved same-session order ID"}
+                    )
+                    client.cancelOrder(order)
+                elif working.order.orderId != order.orderId:
+                    raise ValueError("The inventory cannot identify the exact working order.")
+                elif working.orderStatus.status != "PendingCancel":
+                    self.write("cancel-intent", {**ident, "perm_id": working.order.permId})
+                    client.cancelOrder(working.order)
+                for _ in range(4):
+                    working, terminal = await self._order_evidence(client, owner, order)
+                    if terminal is not None:
+                        break
+                    await asyncio.sleep(0.4)
+            if terminal is None:
+                raise ValueError("The broker did not confirm a terminal status.")
+            self.write(
+                "fixture-order-terminal",
+                {**ident, "perm_id": terminal.order.permId, "status": terminal.orderStatus.status},
+            )
+            return True
+        except Exception as exc:
+            self.write("fixture-order-uncertain", {**ident, "reason": str(exc)})
+            return False
+
+    def _verified_holding(self, book: dict[str, Any]) -> float:
+        rows = book["positions_callbacks"]
+        cache = book.get("positions_cache", [])
+        if len(rows) > 1 or any(row["account"] != ACCOUNT for row in [*rows, *cache]):
+            raise ValueError("The completed book does not identify one paper holding.")
+        quantity = float(rows[0]["quantity"]) if rows else 0.0
+        if not math.isfinite(quantity) or any(row["quantity"] != quantity for row in cache):
+            raise ValueError("The completed paper holding is inconsistent.")
+        self.last_quantity = quantity
+        return quantity
+
+    async def _remaining_keeper(self, quantity: float) -> int:
+        if self.keeper_order is None:
+            return 0
+        working, _ = await self._order_evidence(self.client, CONTROLLER, self.keeper_order)
+        if working is None:
+            return 0
+        order = working.order
+        if (
+            quantity > 0
+            and order.permId > 0
+            and self.keeper_id in {0, order.permId}
+            and order.orderType == "STP"
+            and order.action == "SELL"
+            and order.totalQuantity == quantity
+            and order.auxPrice == self.keeper_price
+            and working.orderStatus.filled == 0
+            and working.orderStatus.status in _STABLE
+        ):
+            self.keeper_id = int(order.permId)
+            return self.keeper_id
+        return 0
+
+    async def offer_close(self, quantity: float, keeper: int) -> None:
+        if datetime.now(_SYDNEY).time() >= _CLOSE_CUTOFF:
+            self.write("close-unavailable", "The 15:45 Sydney fixture cutoff has passed.")
+            return
+        terms = f"cancel keeper {keeper}, then " if keeper else ""
+        close_terms = f"{terms}sell {quantity:g} BHP paper shares at market"
+        self.write("close-offered", {"quantity": quantity, "keeper": keeper, "terms": close_terms})
+        expected = f"CLOSE {keeper}" if keeper else f"CLOSE {quantity:g}"
+        answer = await asyncio.to_thread(input, f"DS decision to {close_terms}. Type {expected}: ")
+        approved = answer == expected and datetime.now(_SYDNEY).time() < _CLOSE_CUTOFF
+        self.write("close-decision", {"operator": "DS", "approved": approved, "keeper": keeper})
+        if not approved:
+            return
+        book = await self._read("before-close")
+        if self._verified_holding(book) != quantity or {
+            row["perm_id"] for row in book["orders"]
+        } != ({keeper} if keeper else set()):
+            raise ValueError("The paper book changed after the close decision.")
+        if keeper:
+            if await self._remaining_keeper(quantity) != keeper or self.keeper_order is None:
+                raise ValueError("The selected keeper changed after the close decision.")
+            if datetime.now(_SYDNEY).time() >= _CLOSE_CUTOFF:
+                raise ValueError("The Sydney fixture cutoff passed before releasing the keeper.")
+            if not await self._cancel_fixture_order(self.client, CONTROLLER, self.keeper_order):
+                raise ValueError("The keeper cancellation could not be confirmed.")
+        book = await self._read("after-keeper-cancel")
+        if self._verified_holding(book) != quantity or book["orders"]:
+            raise ValueError("The verified holding or order book changed during the close handoff.")
+        sale = MarketOrder("SELL", quantity, account=ACCOUNT, tif="DAY", orderRef=uuid4().hex)
+        perm_id = await self._wait(self._place(self.client, sale, close=True), market=True)
+        flat = await self._read("after-close-sale")
+        if (
+            self._verified_holding(flat) != 0
+            or flat["orders"]
+            or sum(
+                row["quantity"]
+                for row in flat["executions"]
+                if row["perm_id"] == perm_id and row["side"] in {"SLD", "SELL"}
+            )
+            != quantity
+        ):
+            raise ValueError("The closing fill and flat paper book could not both be confirmed.")
+
+    async def finish(self, *, linked: bool) -> None:
+        if not self.issued:
+            return
+        preserved = self.keeper_order if linked else None
+        complete = True
+        try:
+            for client, owner, order in self.issued:
+                if order is not preserved:
+                    complete = await self._cancel_fixture_order(client, owner, order) and complete
+            await self._ensure_connected(self.client, CONTROLLER)
+            book = await self._read("cleanup-book")
+            quantity = self._verified_holding(book)
+            if linked:
+                try:
+                    keeper = await self._remaining_keeper(quantity)
+                except Exception as exc:
+                    self.write("keeper-unverified", str(exc))
+                    keeper = 0
+                if not keeper and preserved is not None:
+                    complete = (
+                        await self._cancel_fixture_order(self.client, CONTROLLER, preserved)
+                        and complete
+                    )
+                    book = await self._read("after-invalid-keeper")
+                    quantity = self._verified_holding(book)
+                self.write(
+                    "protection-at-close",
+                    {
+                        "holding": quantity,
+                        "keeper": keeper,
+                        "unprotected": quantity > 0 and not keeper,
+                    },
+                )
+                if quantity > 0:
+                    before_close = len(self.issued)
+                    try:
+                        await self.offer_close(quantity, keeper)
+                    finally:
+                        for client, owner, order in self.issued[before_close:]:
+                            complete = (
+                                await self._cancel_fixture_order(client, owner, order) and complete
+                            )
+            if not complete:
+                raise ValueError("The broker did not verify every fixture order.")
+        finally:
+            try:
+                final = await self._read("final-book")
+                self.write("last-verified-holding", self._verified_holding(final))
+            except Exception as exc:
+                self.write(
+                    "final-book-unavailable",
+                    {"reason": str(exc), "last_verified_holding": self.last_quantity},
+                )
+                raise
+
     async def snapshot_linked(self, keeper: int) -> None:
         await self._verify_stops("final-protected-holding", {keeper})
+
+
+async def execute_fixture(
+    fixture: PaperOrders, request: str, prices: tuple[float | None, ...]
+) -> None:
+    try:
+        await fixture.start()
+        if request == "linked":
+            await run_linked(fixture, *prices)
+        else:
+            await run_explicit_zero(fixture)
+    except Exception as exc:
+        fixture.write("fixture-failure", {"reason": str(exc), "holding": fixture.last_quantity})
+        raise
+    finally:
+        try:
+            await fixture.finish(linked=request == "linked")
+        finally:
+            if fixture.origin is not None:
+                fixture.origin.disconnect()
+            fixture.client.disconnect()
 
 
 def main() -> int:
@@ -384,28 +648,15 @@ def main() -> int:
         state.mkdir(exist_ok=False)
         fixture = PaperOrders(write, state)
 
-        async def run() -> None:
-            try:
-                await fixture.start()
-                if args.request == "linked":
-                    await run_linked(fixture, *prices)
-                else:
-                    await run_explicit_zero(fixture)
-            except Exception:
-                if fixture.client.isConnected():
-                    try:
-                        await fixture._read("failure-book")
-                    except Exception as capture_error:
-                        write("failure-book-unavailable", str(capture_error))
-                raise
-            finally:
-                fixture.client.disconnect()
-
         try:
             with ApplicationLock():
-                asyncio.run(run())
+                asyncio.run(execute_fixture(fixture, args.request, prices))
         except Exception as exc:
-            write("stopped", f"{type(exc).__name__}: {exc}")
+            write("stopped", {"reason": str(exc), "last_verified_holding": fixture.last_quantity})
+            print(
+                f"Fixture stopped. Last verified holding: {fixture.last_quantity!s}. {exc}",
+                file=sys.stderr,
+            )
             return 1
         write("complete", args.request)
     return 0

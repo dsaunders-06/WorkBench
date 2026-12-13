@@ -482,11 +482,19 @@ class RiskConsoleScreen(QWidget):
                 f"{fill.execution_id} · {fill.quantity:g} shares · {fill.executed_at.isoformat()}"
                 for fill in proof.executions
             )
+            attribution = (
+                "Weaker attribution. QAT reconstructed the missing details using the configured "
+                "account, qualified contract and surviving timestamp. A store snapshot time "
+                "can be newer than the original plan.\n"
+                if proof.weaker_attribution
+                else ""
+            )
             answer = QMessageBox.question(
                 self,
                 f"Clear {plan.symbol} exit recovery?",
-                f"{plan.capture_account} · contract {plan.capture_con_id} · "
+                f"{proof.account} · contract {proof.con_id} · "
                 f"{plan.quantity:g} shares closed. No working order.\n"
+                f"{attribution}Window begins {proof.window_start} ({proof.window_source}).\n"
                 f"Evidence from {proof.source}\n{fills}\n\n"
                 "QAT will remove this recovery plan and keep the kill switch as it is.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,

@@ -3,17 +3,86 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from http.client import HTTPException, HTTPSConnection
+from urllib.parse import urlencode
 from xml.etree import ElementTree
-from zoneinfo import ZoneInfo
-
-import requests
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from qat.domain.oms.closed_recovery import ClosingExecution
 from qat.domain.oms.exit_recovery import ExitRecovery
-from qat.security import get_secret
+from qat.security import get_secret, set_secret
 
-_BASE = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService"
+_HOST = "ndcdyn.interactivebrokers.com"
+_PATH = "/AccountManagement/FlexWebService"
+_KEY = "IBKR_FLEX_CONFIG"
+_MAX_BYTES = 10_000_000
+
+
+@dataclass(frozen=True)
+class FlexConfiguration:
+    token: str = field(repr=False)
+    query_id: str
+    timezone: str
+
+    def validate(self) -> None:
+        if not self.token or not self.query_id.isascii() or not self.query_id.isdecimal():
+            raise ValueError("A Flex token and numeric query ID are required.")
+        try:
+            ZoneInfo(self.timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError(
+                "Enter the report's IANA timezone, such as Australia/Sydney."
+            ) from None
+
+
+def load_flex_configuration() -> FlexConfiguration:
+    raw = get_secret(_KEY)
+    if raw is not None:
+        try:
+            return FlexConfiguration(**json.loads(raw))
+        except (TypeError, ValueError):
+            raise ValueError("The stored Flex configuration could not be read.") from None
+    return FlexConfiguration(
+        get_secret("IBKR_FLEX_TOKEN") or "",
+        get_secret("IBKR_FLEX_QUERY_ID") or "",
+        get_secret("IBKR_FLEX_TIMEZONE") or "",
+    )
+
+
+def save_flex_configuration(config: FlexConfiguration) -> None:
+    config.validate()
+    set_secret(_KEY, json.dumps(asdict(config)))
+
+
+async def test_flex_query(config: FlexConfiguration, account: str) -> None:
+    if not account:
+        raise ValueError("Configure the IBKR account before testing its Flex query.")
+    config.validate()
+    report = await asyncio.to_thread(_report, config)
+    _account_statement(report, account)
+
+
+def _document(endpoint: str, token: str, params: dict[str, str]) -> ElementTree.Element:
+    # Use a fixed TLS origin and no redirects or HTTP debug logging. The token is
+    # required in IBKR's query string and must never appear in a surfaced error.
+    connection = HTTPSConnection(_HOST, timeout=8)
+    try:
+        query = urlencode({**params, "t": token, "v": "3"})
+        connection.request("GET", f"{_PATH}/{endpoint}?{query}", headers={"User-Agent": "QAT"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("IBKR Flex did not return a successful report response.")
+        body = response.read(_MAX_BYTES + 1)
+        if len(body) > _MAX_BYTES:
+            raise ValueError("IBKR Flex report exceeded the recovery size limit.")
+        return ElementTree.fromstring(body)
+    except (OSError, HTTPException, ElementTree.ParseError):
+        raise ValueError("The IBKR Flex report could not be retrieved or parsed.") from None
+    finally:
+        connection.close()
 
 
 async def closing_flex_executions(plan: ExitRecovery, now: datetime) -> list[ClosingExecution]:
@@ -21,58 +90,43 @@ async def closing_flex_executions(plan: ExitRecovery, now: datetime) -> list[Clo
 
 
 def _request(plan: ExitRecovery, now: datetime) -> list[ClosingExecution]:
-    from time import sleep
-
-    token = get_secret("IBKR_FLEX_TOKEN")
-    query_id = get_secret("IBKR_FLEX_QUERY_ID")
-    zone = get_secret("IBKR_FLEX_TIMEZONE")
-    if not token or not query_id or not query_id.isdecimal() or not zone:
-        raise ValueError(
-            "No pre-authorized IBKR Flex activity query is available for this recovery."
-        )
-    timezone = ZoneInfo(zone)
+    config = load_flex_configuration()
+    config.validate()
+    timezone = ZoneInfo(config.timezone)
     since = datetime.fromisoformat(plan.captured_at)
     day_from, day_to = since.astimezone(timezone).date(), now.astimezone(timezone).date()
+    report = _report(config, fd=day_from.strftime("%Y%m%d"), td=day_to.strftime("%Y%m%d"))
+    return _executions(report, plan, timezone, day_from.isoformat(), day_to.isoformat())
 
-    def document(endpoint: str, params: dict[str, str]) -> ElementTree.Element:
-        try:
-            with requests.get(
-                f"{_BASE}/{endpoint}",
-                params={**params, "t": token or "", "v": "3"},
-                timeout=(5, 8),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
-                if response.status_code != 200:
-                    raise ValueError("IBKR Flex did not return a successful report response.")
-                body = bytearray()
-                for chunk in response.iter_content(65536):
-                    body.extend(chunk)
-                    if len(body) > 10_000_000:
-                        raise ValueError("IBKR Flex report exceeded the recovery size limit.")
-            return ElementTree.fromstring(body)
-        except (requests.RequestException, ElementTree.ParseError):
-            raise ValueError("The IBKR Flex report could not be retrieved or parsed.") from None
 
-    start = document(
-        "SendRequest",
-        {
-            "q": query_id,
-            "fd": day_from.strftime("%Y%m%d"),
-            "td": day_to.strftime("%Y%m%d"),
-        },
-    )
+def _report(config: FlexConfiguration, **dates: str) -> ElementTree.Element:
+    from time import sleep
+
+    start = _document("SendRequest", config.token, {"q": config.query_id, **dates})
     ref = start.findtext("ReferenceCode") or ""
     if start.findtext("Status") != "Success" or not ref.isdecimal():
-        raise ValueError("IBKR Flex did not accept the activity report request.")
+        code = start.findtext("ErrorCode") or ""
+        suffix = f" (IBKR code {code})" if code.isascii() and code.isdecimal() else ""
+        raise ValueError(f"IBKR Flex did not accept the activity report request{suffix}.")
     for attempt in range(3):
-        report = document("GetStatement", {"q": ref})
+        report = _document("GetStatement", config.token, {"q": ref})
         if report.tag == "FlexQueryResponse":
-            return _executions(report, plan, timezone, day_from.isoformat(), day_to.isoformat())
+            return report
         if report.findtext("ErrorCode") != "1019" or attempt == 2:
             break
         sleep(2)
     raise ValueError("The requested Flex activity report was unavailable.")
+
+
+def _account_statement(report: ElementTree.Element, account: str) -> ElementTree.Element:
+    statements = [
+        node for node in report.findall(".//FlexStatement") if node.get("accountId") == account
+    ]
+    if len(statements) != 1:
+        raise ValueError("IBKR Flex did not return one statement for the configured account.")
+    if statements[0].find("Trades") is None:
+        raise ValueError("The configured IBKR Flex template does not include detailed trades.")
+    return statements[0]
 
 
 def _executions(
@@ -82,14 +136,7 @@ def _executions(
     start: str,
     end: str,
 ) -> list[ClosingExecution]:
-    statements = [
-        node
-        for node in report.findall(".//FlexStatement")
-        if node.get("accountId") == plan.capture_account
-    ]
-    if len(statements) != 1:
-        raise ValueError("IBKR Flex did not return one statement for the captured account.")
-    statement = statements[0]
+    statement = _account_statement(report, plan.capture_account)
     start_day = datetime.strptime(statement.get("fromDate", ""), "%Y%m%d").date().isoformat()
     end_day = datetime.strptime(statement.get("toDate", ""), "%Y%m%d").date().isoformat()
     if start_day > start or end_day < end:

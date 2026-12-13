@@ -139,3 +139,42 @@ def test_a_dirty_build_is_called_out(qtbot, monkeypatch):
     text = " ".join(child.text() for child in group.findChildren(QLabel))
 
     assert "uncommitted changes" in text
+
+
+def test_flex_settings_saves_to_keyring_and_tests_without_a_write(qtbot, monkeypatch):
+    import asyncio
+    import json
+
+    from qat.data.broker import flex_recovery
+
+    runtime = Runtime.build_demo(settings=Settings(_env_file=None, ibkr_account_id="DU123"))
+    screen = SettingsScreen(runtime)
+    qtbot.addWidget(screen)
+    vault = {}
+    checks = []
+    monkeypatch.setattr(flex_recovery, "set_secret", lambda key, value: vault.update({key: value}))
+    monkeypatch.setattr(flex_recovery, "get_secret", vault.get)
+    monkeypatch.setattr(
+        settings_module.env_file,
+        "update_env_file",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Flex settings touched .env")),
+    )
+
+    async def verify(config, account):
+        checks.append((config.token, config.query_id, config.timezone, account, dict(vault)))
+
+    monkeypatch.setattr(settings_module, "test_flex_query", verify)
+    screen.flex_token.setText("123456789")
+    screen.flex_query_id.setText("1234")
+    screen.flex_timezone.setText("Australia/Sydney")
+
+    asyncio.run(screen._test_flex())
+    assert checks == [("123456789", "1234", "Australia/Sydney", "DU123", {})]
+    assert "verified" in screen.flex_status.text()
+    screen.flex_save.click()
+    assert json.loads(vault["IBKR_FLEX_CONFIG"]) == {
+        "token": "123456789",
+        "query_id": "1234",
+        "timezone": "Australia/Sydney",
+    }
+    assert not screen.flex_token.text()
