@@ -20,6 +20,7 @@ SYMBOL = "AAA.AX"
         "verified",
         "older",
         "older-complete",
+        "older-api-only",
         "terminal-aged-out",
         "legacy",
         "legacy-snapshot",
@@ -144,10 +145,8 @@ async def test_closed_exit_requires_fresh_attributed_proof(tmp_path, case):
         async def completed_orders(self):
             return [] if case in {"older", "terminal-aged-out"} else [order]
 
-        async def closing_executions(self, plan, start):
+        async def closing_executions(self, plan):
             self.execution_reads += 1
-            since = datetime.fromisoformat(plan.captured_at)
-            assert start == max(since, datetime(2026, 12, 12, 13, tzinfo=UTC))
             assert (plan.capture_account, plan.capture_con_id) == (ACCOUNT, CON_ID)
             if case == "older":
                 return []
@@ -155,12 +154,16 @@ async def test_closed_exit_requires_fresh_attributed_proof(tmp_path, case):
                 from dataclasses import replace
 
                 return [replace(receipt, account="DU111111")]
+            if case == "older-api-only":
+                from dataclasses import replace
+
+                return [replace(receipt, executed_at=receipt.executed_at - timedelta(days=1))]
             return [receipt]
 
     async def flex(plan, now):
         from dataclasses import replace
 
-        assert case in {"older", "older-complete", "terminal-aged-out"}
+        assert case in {"older", "older-complete", "older-api-only", "terminal-aged-out"}
         rows = ()
         until = datetime(2026, 12, 12, 13, tzinfo=UTC)
         if case == "older":

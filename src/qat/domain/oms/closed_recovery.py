@@ -190,11 +190,10 @@ class ClosedRecoveryReview:
     async def _gateway_receipts(
         self,
         plan: ExitRecovery,
-        read: Callable[[ExitRecovery, datetime], Awaitable[list[ClosingExecution]]],
+        read: Callable[[ExitRecovery], Awaitable[list[ClosingExecution]]],
         day_start: datetime,
-        since: datetime,
     ) -> list[ClosingExecution]:
-        rows = await read(plan, max(day_start, since))
+        rows = await read(plan)
         if any(row.executed_at.utcoffset() is None for row in rows):
             raise ValueError("A Gateway execution has no verified timezone.")
         return [row for row in rows if row.executed_at >= day_start]
@@ -286,7 +285,7 @@ class ClosedRecoveryReview:
                 )
             await self._verify_book(plan, session)
             completed: list[RestingOrder] = await completed_read()
-            recent = await self._gateway_receipts(plan, execution_read, day_start, since)
+            recent = await self._gateway_receipts(plan, execution_read, day_start)
             current_fills = self._closing_fills(plan, recent, since, self._review_time(gateway_day))
             current_quantity = sum(row.quantity for row in current_fills)
             if current_quantity > plan.quantity + 1e-6:
@@ -299,7 +298,7 @@ class ClosedRecoveryReview:
 
             # Read executions again after the archive request. A completed
             # same-session book check must still be the last broker read.
-            recent = await self._gateway_receipts(plan, execution_read, day_start, since)
+            recent = await self._gateway_receipts(plan, execution_read, day_start)
             checked_at = self._review_time(gateway_day)
             if session_read() != session:
                 raise ValueError("The open-order session changed during the recovery review.")

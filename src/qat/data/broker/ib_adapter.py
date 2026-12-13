@@ -1313,21 +1313,16 @@ class IBAdapter:
             raise ValueError(f"IBKR could not qualify the recovery contract for {symbol}.")
         return account, con_id
 
-    async def closing_executions(
-        self, plan: ExitRecovery, start: datetime
-    ) -> list[ClosingExecution]:
+    async def closing_executions(self, plan: ExitRecovery) -> list[ClosingExecution]:
         request = getattr(self.ib_client, "reqExecutionsAsync", None)
         if not callable(request) or plan.capture_account != self.settings.ibkr_account_id:
             raise ValueError("IBKR cannot retrieve executions for the recovery account.")
         self._require_open_order_sync()
         session = self.open_order_session()
         fills = await self._call(
-            request(
-                ExecutionFilter(
-                    acctCode=plan.capture_account,
-                    time=start.astimezone(UTC).strftime("%Y%m%d-%H:%M:%S"),
-                )
-            ),
+            # Apply the window to canonical execution times after the read.
+            # Gateway-side time filtering has not been measured for this account.
+            request(ExecutionFilter(acctCode=plan.capture_account)),
             "closed recovery executions",
         )
         self._require_open_order_sync(session=session)

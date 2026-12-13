@@ -513,3 +513,20 @@ async def test_cancel_does_not_cross_broker_sessions(monkeypatch, retry):
         assert client.cancelled_orders == ([native] if retry else [])
     finally:
         await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_closed_recovery_requests_account_executions_without_a_broker_time_filter():
+    from qat.domain.oms.exit_recovery import ExitRecovery
+
+    class Client(FakeIBClient):
+        async def reqExecutionsAsync(self, request):
+            assert request.acctCode == "DU_TEST"
+            assert not request.time
+            return []
+
+    adapter = IBAdapter(Client(), EventBus(), settings=Settings(ibkr_account_id="DU_TEST"))
+    rows = await adapter.closing_executions(
+        ExitRecovery("BHP.AX", 10, 35, capture_account="DU_TEST", capture_con_id=182)
+    )
+    assert rows == []
