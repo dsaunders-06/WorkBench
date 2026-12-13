@@ -540,3 +540,161 @@ async def test_keeper_rechecks_wire_terms_after_completed_orders_before_cancelli
         original,
         permit=lambda row: fixture._keeper_remaining_size(row) is not None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned_type", [1, 3])
+async def test_linked_quotes_request_delayed_data_and_log_source_times_after_reconnect(
+    tmp_path, monkeypatch, returned_type
+):
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from ib_async import IB
+
+    from scripts import a02_paper_order_evidence as script
+
+    sydney = timezone(timedelta(hours=11))
+    received = datetime(2026, 12, 14, 10, 46, tzinfo=sydney)
+    traded = received - (timedelta(minutes=20) if returned_type == 3 else timedelta(seconds=1))
+    calls = []
+
+    class Client:
+        connected = False
+        tier = 1
+
+        def __init__(self):
+            self.wrapper = IB().wrapper
+
+        async def connectAsync(self, *_args, **_kwargs):
+            calls.append("connect")
+            self.connected = True
+            self.tier = 1
+
+        def disconnect(self):
+            self.connected = False
+
+        def isConnected(self):
+            return self.connected
+
+        def managedAccounts(self):
+            return [script.ACCOUNT]
+
+        async def qualifyContractsAsync(self, contract):
+            contract.conId = 41
+            return [contract]
+
+        def reqMarketDataType(self, value):
+            calls.append(("tier", value))
+            self.tier = value
+
+        async def reqTickersAsync(self, contract):
+            calls.append("quote")
+            ticker = self.wrapper.tickers[hash(contract)]
+            if self.tier == 3:
+                ticker.bid = 40
+                ticker.ask = 41
+                ticker.marketDataType = returned_type
+                ticker.time = received
+                ticker.delayedLastTimestamp = traded if returned_type == 3 else None
+                ticker.lastTimestamp = traded if returned_type == 1 else None
+            return [ticker]
+
+    monkeypatch.setattr(script, "IB", Client)
+    rows = []
+    fixture = script.PaperOrders(lambda step, row: rows.append((step, row)), tmp_path)
+    await fixture.start()
+    await fixture.linked_preflight(35, 34, 50)
+    await fixture.reopen()
+    await fixture.linked_preflight(35, 34, 50)
+
+    assert calls == ["connect", ("tier", 3), "quote", "connect", ("tier", 3), "quote"]
+    assert [row for step, row in rows if step == "paper-quote"] == [
+        {
+            "bid": 40,
+            "ask": 41,
+            "market_data_type_requested": 3,
+            "market_data_type": returned_type,
+            "quote_received_at_utc": received.astimezone(UTC).isoformat(),
+            "quote_timestamp_source": "ticker_update",
+            "last_trade_at_utc": traded.astimezone(UTC).isoformat(),
+        }
+    ] * 2
+
+
+@pytest.mark.asyncio
+async def test_linked_quote_allows_the_documented_snapshot_window(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from ib_async import IB
+
+    from scripts import a02_paper_order_evidence as script
+
+    wrapper = IB().wrapper
+
+    async def snapshot(contract):
+        ticker = wrapper.tickers[hash(contract)]
+        ticker.marketDataType = 3
+        ticker.bid = 40
+        ticker.ask = 41
+        return [ticker]
+
+    async def wait_for(snapshot, timeout):
+        quote = await snapshot
+        assert timeout > 11
+        return quote
+
+    monkeypatch.setattr(script.asyncio, "wait_for", wait_for)
+    evidence = {}
+    fixture = script.PaperOrders(evidence.__setitem__, tmp_path)
+    fixture.contract.conId = 42
+    fixture.client = SimpleNamespace(
+        wrapper=wrapper,
+        isConnected=lambda: True,
+        managedAccounts=lambda: [script.ACCOUNT],
+        reqMarketDataType=lambda _tier: None,
+        reqTickersAsync=snapshot,
+    )
+    await fixture.linked_preflight(35, 34, 50)
+    quote = evidence["paper-quote"]
+    assert quote["quote_timestamp_source"] == "snapshot_completed"
+    assert datetime.fromisoformat(quote["quote_received_at_utc"]).tzinfo == UTC
+    assert quote["last_trade_at_utc"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_followup", [False, True])
+async def test_linked_quote_uses_only_evidence_from_its_snapshot(
+    tmp_path, monkeypatch, empty_followup
+):
+    from ib_async import IB
+
+    from scripts import a02_paper_order_evidence as script
+
+    evidence = []
+    fixture = script.PaperOrders(lambda step, row: evidence.append((step, row)), tmp_path)
+    fixture.contract.conId = 41
+    client = IB()
+    fixture.client = client
+    monkeypatch.setattr(client, "isConnected", lambda: True)
+    monkeypatch.setattr(client, "managedAccounts", lambda: [script.ACCOUNT])
+    monkeypatch.setattr(client, "reqMarketDataType", lambda _tier: None)
+    monkeypatch.setattr(client.client, "getReqId", iter((101, 102)).__next__)
+
+    def send(req_id, *_args):
+        if req_id == 101:
+            client.wrapper.tcpDataArrived()
+            client.wrapper.priceSizeTick(req_id, 66, 40, 1)
+            client.wrapper.priceSizeTick(req_id, 67, 41, 1)
+            client.wrapper.tcpDataProcessed()
+        # No marketDataType callback on either request, and no quote on #102.
+        client.wrapper.tickSnapshotEnd(req_id)
+
+    monkeypatch.setattr(client.client, "reqMktData", send)
+    await fixture.linked_preflight(35, 34, 50)
+    if empty_followup:
+        with pytest.raises(ValueError, match="finite bid and ask"):
+            await fixture.linked_preflight(35, 34, 50)
+        assert len(evidence) == 1
+    else:
+        assert evidence[0][1]["market_data_type"] is None

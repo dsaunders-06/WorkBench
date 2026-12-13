@@ -28,6 +28,7 @@ from ib_async import (
     OrderState,
     Stock,
     StopOrder,
+    Ticker,
     Trade,
 )
 
@@ -59,6 +60,8 @@ APPROVALS = {
     "linked": "A02 paper linked and owner-client cancellation",
 }
 CONTROLLER, ORIGIN = 100, 101
+_DELAYED_MARKET_DATA = 3
+_QUOTE_TIMEOUT = 15.0
 _STABLE = {"Submitted", "PreSubmitted"}
 _TERMINAL = {"Filled", "Cancelled", "ApiCancelled"}
 _CLOSE_CUTOFF = time(15, 45)
@@ -242,13 +245,58 @@ class PaperOrders:
 
     async def _current_quote(self) -> tuple[float, float]:
         self.require_account(self.client)
-        rows = await asyncio.wait_for(self.client.reqTickersAsync(self.contract), 8)
-        if len(rows) != 1 or not (0 < rows[0].bid <= rows[0].ask < math.inf):
-            raise ValueError(
-                "A current finite bid and ask are required for conditional paper orders."
+        # The market-data type belongs to the connection and resets on connect.
+        self.client.reqMarketDataType(_DELAYED_MARKET_DATA)
+        # ib_async reuses tickers by qualified contract. Seed a fresh one for
+        # this snapshot so an empty reply cannot reuse an earlier quote.
+        # Tier zero stays unknown until a marketDataType callback updates it.
+        cache = self.client.wrapper.tickers
+        key = hash(self.contract)
+        previous = cache.get(key)
+        ticker = Ticker(
+            contract=self.contract, defaults=self.client.wrapper.defaults, marketDataType=0
+        )
+        cache[key] = ticker
+        try:
+            # A snapshot can take about eleven seconds to complete.
+            rows = await asyncio.wait_for(
+                self.client.reqTickersAsync(self.contract), _QUOTE_TIMEOUT
             )
-        self.write("paper-quote", {"bid": rows[0].bid, "ask": rows[0].ask})
-        return float(rows[0].bid), float(rows[0].ask)
+        finally:
+            if previous is None:
+                cache.pop(key, None)
+            else:
+                cache[key] = previous
+        self.require_account(self.client)
+        if len(rows) != 1 or rows[0] is not ticker or not (0 < ticker.bid <= ticker.ask < math.inf):
+            raise ValueError("A finite bid and ask are required from the current paper snapshot.")
+        received = ticker.time
+        time_source = "ticker_update"
+        if received is None or received.utcoffset() is None:
+            received = datetime.now(UTC)
+            time_source = "snapshot_completed"
+        last_trade = (
+            ticker.lastTimestamp
+            if ticker.marketDataType in {1, 2}
+            else ticker.delayedLastTimestamp or ticker.lastTimestamp
+        )
+        self.write(
+            "paper-quote",
+            {
+                "bid": ticker.bid,
+                "ask": ticker.ask,
+                "market_data_type_requested": _DELAYED_MARKET_DATA,
+                "market_data_type": ticker.marketDataType or None,
+                "quote_received_at_utc": received.astimezone(UTC).isoformat(),
+                "quote_timestamp_source": time_source,
+                "last_trade_at_utc": (
+                    last_trade.astimezone(UTC).isoformat()
+                    if last_trade is not None and last_trade.utcoffset() is not None
+                    else None
+                ),
+            },
+        )
+        return float(ticker.bid), float(ticker.ask)
 
     async def linked_preflight(
         self, keep_price: float, stop_price: float, target_price: float
