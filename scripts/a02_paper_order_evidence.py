@@ -11,13 +11,25 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
+from copy import copy
+from dataclasses import replace
 from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from ib_async import IB, LimitOrder, MarketOrder, Order, Stock, StopOrder, Trade
+from ib_async import (
+    IB,
+    Contract,
+    LimitOrder,
+    MarketOrder,
+    Order,
+    OrderState,
+    Stock,
+    StopOrder,
+    Trade,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
@@ -124,6 +136,8 @@ class PaperOrders:
 
     async def _read(self, label: str) -> dict[str, Any]:
         self.require_account(self.client)
+        if {"openOrders", "positions"}.intersection(self.client.wrapper._futures):
+            raise ValueError("An earlier fixture book request is still pending.")
         evidence = await capture(self.client, self.contract.conId)
         self.require_account(self.client)
         self.write(label, evidence)
@@ -370,12 +384,49 @@ class PaperOrders:
             and (not order.permId or order.permId == observed.permId)
         )
 
+    async def _fresh_open_orders(self, client: IB) -> list[Trade]:
+        # ib_async merges only some fields into a cached Trade on openOrder.
+        # In particular, cached parent, OCA and TIF can survive a broker change.
+        wrapper = client.wrapper
+        if "openOrders" in wrapper._futures:
+            raise ValueError("An earlier fixture open-order request is still pending.")
+        original = wrapper.openOrder
+        observed: dict[tuple[int, int, int], tuple[Contract, Order, str]] = {}
+
+        def capture_terms(
+            order_id: int, contract: Contract, order: Order, state: OrderState
+        ) -> None:
+            if not order.whatIf:
+                key = (order.clientId, order.orderId, order.permId)
+                observed[key] = (copy(contract), copy(order), state.status)
+            original(order_id, contract, order, state)
+
+        setattr(wrapper, "openOrder", capture_terms)  # noqa: B010 - Scoped wire callback.
+        try:
+            trades = await asyncio.wait_for(asyncio.shield(client.reqAllOpenOrdersAsync()), 4)
+        finally:
+            setattr(wrapper, "openOrder", original)  # noqa: B010 - Restore wire callback.
+        result = []
+        for trade in trades:
+            cached = trade.order
+            key = (cached.clientId, cached.orderId, cached.permId)
+            if key not in observed:
+                raise ValueError("A fixture order lacks a fresh wire callback.")
+            contract, order, raw_status = observed[key]
+            status = trade.orderStatus
+            if status.status in _STABLE and raw_status not in _STABLE:
+                status = replace(status, status=raw_status)
+            result.append(replace(trade, contract=contract, order=order, orderStatus=status))
+        return result
+
     async def _order_evidence(
         self, client: IB, owner: int, order: Order
     ) -> tuple[Trade | None, Trade | None]:
         await self._ensure_connected(client, owner)
-        working = await asyncio.wait_for(client.reqAllOpenOrdersAsync(), 4)
-        completed = await asyncio.wait_for(client.reqCompletedOrdersAsync(False), 4)
+        working = await self._fresh_open_orders(client)
+        if "completedOrders" in client.wrapper._futures:
+            raise ValueError("An earlier fixture completed-order request is still pending.")
+        completed = await asyncio.wait_for(asyncio.shield(client.reqCompletedOrdersAsync(False)), 4)
         self.require_account(client)
         matches = [row for row in working if self._is_issued_trade(row, owner, order)]
         terminals = [
@@ -458,6 +509,11 @@ class PaperOrders:
             or self.keeper_id not in {0, order.permId}
             or order.orderType != "STP"
             or order.action != "SELL"
+            or order.parentId != 0
+            or order.parentPermId != 0
+            or bool(order.ocaGroup)
+            or order.ocaType != 0
+            or order.tif != "DAY"
             or order.totalQuantity != QUANTITY
             or not math.isfinite(order.auxPrice)
             or not math.isfinite(self.keeper_price)

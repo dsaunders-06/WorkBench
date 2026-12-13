@@ -150,6 +150,7 @@ async def test_failure_cleans_fixture_orders_through_their_owners(
             client=SimpleNamespace(clientId=client_id, getReqId=iter(range(1, 20)).__next__),
             isConnected=lambda: True,
             managedAccounts=lambda: [script.ACCOUNT],
+            wrapper=SimpleNamespace(_futures={}),
             placeOrder=place,
             cancelOrder=cancel,
             reqAllOpenOrdersAsync=AsyncMock(
@@ -158,6 +159,10 @@ async def test_failure_cleans_fixture_orders_through_their_owners(
             reqCompletedOrdersAsync=AsyncMock(side_effect=lambda _api: list(terminal)),
         )
 
+    async def fresh_orders(client):
+        return await client.reqAllOpenOrdersAsync()
+
+    monkeypatch.setattr(fixture, "_fresh_open_orders", fresh_orders)
     fixture.client = owner(script.CONTROLLER)
     fixture.origin = owner(script.ORIGIN) if linked else None
     monkeypatch.setattr(
@@ -177,7 +182,8 @@ async def test_failure_cleans_fixture_orders_through_their_owners(
     monkeypatch.setattr(fixture, "offer_close", offer, raising=False)
     if linked:
         keeper = fixture._place(
-            fixture.client, StopOrder("SELL", 20, 35, account=script.ACCOUNT, orderRef="keeper")
+            fixture.client,
+            StopOrder("SELL", 20, 35, account=script.ACCOUNT, tif="DAY", orderRef="keeper"),
         )
         fixture.keeper_order = keeper.order
         fixture.keeper_id = keeper.order.permId
@@ -317,6 +323,9 @@ async def test_parentless_oca_orders_transmit_independently(tmp_path, monkeypatc
         ("omitted holding", None, 35.0, 0, False, False),
         ("missing remaining quantity", 20, 35.0, 0, False, False),
         ("pre-cancel read failure", 10, 35.0, 0, False, False),
+        ("new OCA group", 10, 35.0, 0, False, False),
+        ("new parent", 10, 35.0, 0, False, False),
+        ("changed TIF", 10, 35.0, 0, False, False),
     ],
 )
 async def test_linked_finish_uses_verified_keeper_and_remaining_size(
@@ -338,6 +347,7 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
         permId=81,
         clientId=script.CONTROLLER,
         orderRef="keeper",
+        tif="DAY",
     )
     observed = StopOrder(
         "SELL",
@@ -348,6 +358,9 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
         permId=81,
         clientId=script.CONTROLLER,
         orderRef="keeper",
+        tif="GTC" if case == "changed TIF" else "DAY",
+        parentId=12 if case == "new parent" else 0,
+        ocaGroup="other-group" if case == "new OCA group" else "",
     )
     working = Trade(
         fixture.contract,
@@ -430,3 +443,46 @@ async def test_close_cannot_sell_when_unverified_keeper_is_merely_absent(tmp_pat
     monkeypatch.setattr(fixture, "_place", place)
     with pytest.raises(ValueError, match="keeper could not be verified terminal"):
         await fixture.offer_close(20, 0)
+
+
+@pytest.mark.asyncio
+async def test_keeper_evidence_uses_linkage_from_the_fresh_wire_callback(tmp_path):
+    from copy import copy
+    from types import SimpleNamespace
+
+    from ib_async import OrderState, OrderStatus, StopOrder, Trade
+
+    from scripts import a02_paper_order_evidence as script
+
+    fixture = script.PaperOrders(lambda *_args: None, tmp_path)
+    cached = StopOrder(
+        "SELL",
+        20,
+        35,
+        account=script.ACCOUNT,
+        tif="DAY",
+        orderRef="keeper",
+        clientId=script.CONTROLLER,
+        orderId=8,
+        permId=81,
+    )
+    raw = copy(cached)
+    raw.ocaGroup = "changed-on-the-wire"
+
+    def original(*_args):
+        pass
+
+    wrapper = SimpleNamespace(openOrder=original, _futures={})
+
+    async def read():
+        wrapper.openOrder(8, fixture.contract, raw, OrderState(status="Submitted"))
+        return [
+            Trade(fixture.contract, cached, OrderStatus(status="Submitted", filled=0, remaining=20))
+        ]
+
+    client = SimpleNamespace(wrapper=wrapper, reqAllOpenOrdersAsync=read)
+    rows = await fixture._fresh_open_orders(client)
+    assert rows[0].order.ocaGroup == "changed-on-the-wire"
+    assert rows[0].orderStatus.remaining == 20
+    assert cached.ocaGroup == ""
+    assert wrapper.openOrder is original
