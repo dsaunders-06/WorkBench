@@ -137,3 +137,20 @@ Request A succeeded on its approved retry. B and C are separately named scripted
 New broker exit plans attach the account, qualified contract and capture time even when the position row disappears between reads. A capture error rejects the exit and runs protection recovery. Legacy reviews qualify the symbol, use the configured account, and display the exact surviving timestamp source and weaker attribution. QAT uses TWS executions first and reads the OS-keyring Flex configuration when it needs dated historical coverage or independent corroboration. The Flex settings test is read-only. [Closed exit recovery](../docs/reviews/a02-flat-position-operator-path.md)
 
 The revised paper fixture cancels unconfirmed orders only through the owning client and records the terminal evidence and final book. Request C automatically cancels a verified working keeper only if the completed holding is explicitly zero or its remaining sell quantity exceeds the verified long holding. Remaining quantity must agree with filled quantity. QAT compares the approved and observed stop prices after applying the existing ASX sell tick rule to both. A missing or changed keeper is left in place and flagged as possible missing protection. A fresh wire callback must confirm the keeper is parentless, has no OCA linkage and is a DAY order. An omitted position does not authorize cancellation. Any close using live order IDs requires a fresh DS decision. If QAT cannot verify working keeper coverage or terminal evidence, the close cannot send a sale. Request B's separate approval remains fixed to its exact clean checkout. [Paper evidence runbook](../docs/reviews/a02-paper-gateway-evidence-plan.md)
+
+### Request C working-state recheck and close-only recovery
+
+For selected cancellations, QAT treats `PreSubmitted` and `Submitted` as the
+same working state from operator preview through the broker send checks. The
+order identity, account, contract, owner, size, order terms, linkage and fill
+evidence must still match. For the standalone paper keeper, an empty OCA group
+establishes that the order has no OCA linkage even if the Gateway reports a
+populated OCA type. Fresh wire status, quantity, price, TIF and parent checks
+still apply.
+
+The close-only paper request uses a separate named DS approval. It checks the
+existing 20-share BHP long and sole keeper against an account-wide read, requires
+completed cancellation evidence with zero fills, and rechecks the holding and
+order book before one market sale. If the account-wide final book omits BHP, the
+completed sale must independently prove the 20 shares closed. The mode records
+the last verified holding on failure. [Paper evidence runbook](../docs/reviews/a02-paper-gateway-evidence-plan.md#close-only-approval-for-the-existing-request-c-holding)

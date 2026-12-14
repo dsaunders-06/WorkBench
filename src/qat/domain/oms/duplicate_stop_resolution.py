@@ -10,7 +10,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -64,6 +64,15 @@ def _covers(order: RestingOrder, held: float) -> bool:
 def _find(orders: list[RestingOrder], perm_id: int) -> RestingOrder | None:
     matches = [order for order in orders if order.perm_id == perm_id]
     return matches[0] if len(matches) == 1 else None
+
+
+def same_working_order(current: RestingOrder, expected: RestingOrder) -> bool:
+    """Only Submitted and PreSubmitted may differ on an authorized selection."""
+    return (
+        current.status in _CONFIRMED_WORKING
+        and expected.status in _CONFIRMED_WORKING
+        and replace(current, status=expected.status) == expected
+    )
 
 
 def is_parent(parent: RestingOrder, child: RestingOrder) -> bool:
@@ -506,7 +515,8 @@ class DuplicateStopResolution:
                 raise SelectedStopRefused("A selected order is partly filled.")
             if not math.isfinite(order.quantity) or order.quantity <= 0:
                 raise SelectedStopRefused("A selected order has no verified remaining quantity.")
-            if order != _find(shown, perm_id) or order.status not in _CONFIRMED_WORKING:
+            expected = _find(shown, perm_id)
+            if expected is None or not same_working_order(order, expected):
                 raise SelectedStopRefused("A selected order changed. Review the latest order book.")
             if not is_protective_leg(order) or not self._same_holding(order, pos):
                 raise SelectedStopRefused("A selected order does not match the QAT holding.")

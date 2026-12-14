@@ -69,3 +69,42 @@ QAT writes the request results outside Git, including the commit, operator decis
 ## 13 December 2026 checkpoint
 
 The working `exit_recovery.json` was read with no writes. It contained zero plans and therefore zero plans without capture details. No credential or order evidence was copied into Git. The one-time Request B resumption was created and verified active. The dedicated checkout was clean at the exact approved SHA. No broker contact or market-status claim was made ahead of the authorized window.
+
+## Close-only approval for the existing Request C holding
+
+**Pending DS approval by name and exact commit.** The request name is
+`A02 paper close existing BHP holding`. The last completed account capture from
+Request C showed DUQ200898 long 20 BHP.AX and keeper 1692346938 as the only working
+order, a DAY sell stop for 20 at AUD 54.02, owned by client 100. This is the
+starting book the script requires. It reads the current account-wide book and
+verifies fresh keeper terms. If the holding, account, keeper, order book or
+session differs, it stops. In particular, if the DAY keeper has expired by the
+next session, the approved close-only path refuses to send a sale and reports
+what it finds for a new DS decision.
+
+The script opens the loopback paper Gateway at `127.0.0.1:4002` using client 100,
+holds the application lock and records the DS decision that trading is suspended.
+After the exact request is approved and `APPROVE` is entered, it cancels only
+keeper 1692346938 through client 100. It requires a completed cancelled order with
+zero fills, a completed position request still showing long 20, and a fresh empty
+open-order book. It then sends one DAY market sell for 20 and requires correlated
+executions and a completed flat book. An omitted BHP row establishes flatness
+only with the verified sale. If any step fails, it logs the latest book and any
+working orders if readable. No retry, extra cancellation, or replacement stop is
+sent. The ascertained filled quantity may be less than 20 when the outcome is
+uncertain, so the latest verified holding is recorded separately from any
+omission.
+
+Use a clean detached checkout of the reviewed commit and a new private output
+path outside Git. The script requires continuous ASX trading and at least 85
+seconds before the 15:45 Sydney cutoff before sending the cancellation. The
+cancellation, sale and proof of flatness must complete before that cutoff. The
+account evidence can be collected after a failure. No QAT application launch or
+live configuration access is needed.
+
+```powershell
+& 'C:\Claude Programming\.venv\Scripts\python.exe' -B .\scripts\a02_paper_order_evidence.py close-only --approval 'A02 paper close existing BHP holding' --approved-commit $approvedCommit --output $privateEvidenceJsonl
+```
+
+A new Request C needs a fresh DS approval after the paper account is verified
+flat.

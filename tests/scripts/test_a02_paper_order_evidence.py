@@ -55,9 +55,10 @@ async def test_request_c_uses_owner_fixture_and_resolves_only_the_two_selected_l
     fixture.snapshot_linked.assert_awaited_once_with(11)
 
 
+@pytest.mark.parametrize("request_mode", ["linked", "close-only"])
 @pytest.mark.parametrize("fault", ["wrong-name", "dirty", "wrong-commit"])
 def test_script_refuses_unapproved_or_unpinned_request_before_creating_a_client(
-    monkeypatch, tmp_path, fault
+    monkeypatch, tmp_path, fault, request_mode
 ):
     import sys
 
@@ -65,13 +66,13 @@ def test_script_refuses_unapproved_or_unpinned_request_before_creating_a_client(
 
     approved = "a" * 40
     output = tmp_path / "private.jsonl"
-    approval = "different request" if fault == "wrong-name" else script.APPROVALS["linked"]
+    approval = "different request" if fault == "wrong-name" else script.APPROVALS[request_mode]
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "a02",
-            "linked",
+            request_mode,
             "--approval",
             approval,
             "--approved-commit",
@@ -323,6 +324,7 @@ async def test_parentless_oca_orders_transmit_independently(tmp_path, monkeypatc
         ("omitted holding", None, 35.0, 0, False, False),
         ("missing remaining quantity", 20, 35.0, 0, False, False),
         ("pre-cancel read failure", 10, 35.0, 0, False, False),
+        ("recorded Request C keeper", 20, 54.02, 0, False, True),
         ("new OCA group", 10, 35.0, 0, False, False),
         ("new parent", 10, 35.0, 0, False, False),
         ("changed TIF", 10, 35.0, 0, False, False),
@@ -338,15 +340,20 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
     journal = {}
     fixture = script.PaperOrders(journal.__setitem__, tmp_path)
     approved_price = 34.999 if case == "tick rounding" else 35.0
+    recorded = case == "recorded Request C keeper"
+    if recorded:
+        approved_price = 54.02
+    order_id, perm_id = (28, 1692346938) if recorded else (8, 81)
+    order_ref = "keeper"
     original = StopOrder(
         "SELL",
         20,
         approved_price,
         account=script.ACCOUNT,
-        orderId=8,
-        permId=81,
+        orderId=order_id,
+        permId=perm_id,
         clientId=script.CONTROLLER,
-        orderRef="keeper",
+        orderRef=order_ref,
         tif="DAY",
     )
     observed = StopOrder(
@@ -354,11 +361,12 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
         20,
         reported_price,
         account=script.ACCOUNT,
-        orderId=8,
-        permId=81,
+        orderId=order_id,
+        permId=perm_id,
         clientId=script.CONTROLLER,
-        orderRef="keeper",
+        orderRef=order_ref,
         tif="GTC" if case == "changed TIF" else "DAY",
+        ocaType=3 if recorded else 0,
         parentId=12 if case == "new parent" else 0,
         ocaGroup="other-group" if case == "new OCA group" else "",
     )
@@ -366,12 +374,12 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
         fixture.contract,
         observed,
         OrderStatus(
-            status="Submitted",
+            status="PreSubmitted" if recorded else "Submitted",
             filled=filled,
             remaining=0 if case == "missing remaining quantity" else 20 - filled,
         ),
     )
-    fixture.keeper_id = 81
+    fixture.keeper_id = perm_id
     fixture.keeper_price = approved_price
     fixture.keeper_order = original
     fixture.issued.append((fixture.client, script.CONTROLLER, original))
@@ -390,7 +398,7 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
             "positions_callbacks": (
                 [] if holding is None else [{"account": script.ACCOUNT, "quantity": holding}]
             ),
-            "orders": [{"perm_id": 81}],
+            "orders": [{"perm_id": perm_id}],
         }
 
     fixture._read = AsyncMock(side_effect=read_book)
@@ -404,7 +412,7 @@ async def test_linked_finish_uses_verified_keeper_and_remaining_size(
 
     assert cancel_keeper.await_count == int(cancel)
     if holding:
-        offer.assert_awaited_once_with(holding, 81 if covered else 0)
+        offer.assert_awaited_once_with(holding, perm_id if covered else 0)
     else:
         offer.assert_not_awaited()
     assert journal["protection-at-close"]["possibly_unprotected"] == (
@@ -698,3 +706,142 @@ async def test_linked_quote_uses_only_evidence_from_its_snapshot(
         assert len(evidence) == 1
     else:
         assert evidence[0][1]["market_data_type"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "effects"),
+    [
+        (None, ["cancel", "sell"]),
+        ("different holding", []),
+        ("other working order", []),
+        ("wire terms changed", []),
+        ("wrong owner", []),
+        ("unconfirmed cancel", ["cancel"]),
+        ("cancelled with fill", ["cancel"]),
+        ("late after cancel", ["cancel"]),
+        ("position changed after cancel", ["cancel"]),
+        ("order appeared before sale", ["cancel"]),
+        ("sale unconfirmed", ["cancel", "sell"]),
+        ("omitted holding without sale evidence", ["cancel", "sell"]),
+        ("not flat", ["cancel", "sell"]),
+    ],
+)
+async def test_close_only_uses_one_owned_cancel_and_one_sale(tmp_path, monkeypatch, fault, effects):
+    from copy import copy
+    from datetime import datetime
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from ib_async import OrderStatus, StopOrder, Trade
+
+    from scripts import a02_paper_order_evidence as script
+
+    actions = []
+    journal = {}
+    fixture = script.PaperOrders(journal.__setitem__, tmp_path)
+    fixture.contract.conId = 4036812
+    keeper = StopOrder(
+        "SELL", 20, 54.02, account="DUQ200898", clientId=100, orderId=28,
+        permId=1692346938, orderRef="recorded-keeper", tif="DAY",
+        ocaType=3,
+    )
+    working = Trade(
+        fixture.contract, keeper, OrderStatus(status="PreSubmitted", remaining=20, filled=0)
+    )
+    terminal = copy(keeper)
+    terminal.orderId = terminal.clientId = 0
+    terminal.filledQuantity = 5 if fault == "cancelled with fill" else 0
+    cancelled = Trade(fixture.contract, terminal, OrderStatus(status="Cancelled"))
+    paper_position = {"account": "DUQ200898", "con_id": 4036812, "quantity": 20}
+    keeper_row = {"perm_id": 1692346938, "status": "PreSubmitted"}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            minute = 45 if fault == "late after cancel" and actions else 0
+            return datetime(2026, 12, 14, 14 if minute == 0 else 15, minute, tzinfo=tz)
+
+    async def book(_label, **_kwargs):
+        current = {"positions_cache": [], "positions_callbacks": [], "orders": [], "executions": []}
+        if not actions:
+            quantity = 19 if fault == "different holding" else 20
+            current["positions_callbacks"] = [{**paper_position, "quantity": quantity}]
+            current["orders"] = [keeper_row]
+            if fault == "other working order":
+                current["orders"].append({"perm_id": 999, "status": "Submitted"})
+        elif actions == ["cancel"]:
+            quantity = 15 if fault == "position changed after cancel" else 20
+            current["positions_callbacks"] = [{**paper_position, "quantity": quantity}]
+        else:
+            if fault in {"not flat", "sale unconfirmed"}:
+                current["positions_callbacks"] = [paper_position]
+            if fault == "sale unconfirmed":
+                current["orders"] = [{"perm_id": 202, "status": "Submitted"}]
+            if fault != "omitted holding without sale evidence":
+                current["executions"] = [
+                    {"perm_id": 202, "side": "SLD", "quantity": 20, "execution_id": "sale"}
+                ]
+        return current
+
+    def cancel(order):
+        assert order is keeper
+        actions.append("cancel")
+
+    def place(contract, order):
+        assert contract.conId == 4036812
+        assert (order.clientId, order.account, order.action) == (100, "DUQ200898", "SELL")
+        assert (order.orderType, order.totalQuantity) == ("MKT", 20)
+        actions.append("sell")
+        order.permId = 202
+        status = (
+            OrderStatus(status="Cancelled") if fault == "sale unconfirmed"
+            else OrderStatus(status="Filled", filled=20, remaining=0)
+        )
+        return Trade(contract, order, status)
+
+    async def raw_orders(_client):
+        if actions:
+            return [working] if fault == "order appeared before sale" else []
+        if fault == "wire terms changed":
+            working.order.auxPrice = 54.03
+        if fault == "wrong owner":
+            working.order.clientId = 101
+        return [working]
+
+    async def completed(_api_only):
+        return [] if fault == "unconfirmed cancel" else [cancelled]
+
+    fixture.client = SimpleNamespace(
+        client=SimpleNamespace(clientId=100, getReqId=lambda: 29),
+        isConnected=lambda: True,
+        managedAccounts=lambda: ["DUQ200898"],
+        cancelOrder=cancel,
+        placeOrder=place,
+        reqCompletedOrdersAsync=completed,
+        wrapper=SimpleNamespace(_futures={}),
+        disconnect=MagicMock(),
+    )
+    fixture.start = AsyncMock()
+    fixture._read = AsyncMock(side_effect=book)
+    fixture._fresh_open_orders = AsyncMock(side_effect=raw_orders)
+    monkeypatch.setattr(script, "datetime", Clock)
+    monkeypatch.setattr(script, "_CLOSE_KEEPER_REF", sha256(b"recorded-keeper").hexdigest())
+    monkeypatch.setattr(
+        script, "session_for",
+        lambda *_args: SimpleNamespace(trading_state="continuous", seconds_to_close=2000),
+    )
+
+    if fault is None:
+        await script.execute_fixture(fixture, "close-only", (None, None, None))
+        assert journal["last-verified-holding"] == 0
+    else:
+        with pytest.raises(ValueError):
+            await script.execute_fixture(fixture, "close-only", (None, None, None))
+        assert "fixture-failure" in journal
+        if fault == "omitted holding without sale evidence":
+            assert journal["last-verified-holding"] == 20
+            assert journal["final-holding-omitted"]
+    assert actions == effects
+    fixture.client.disconnect.assert_called_once()

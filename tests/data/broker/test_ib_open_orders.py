@@ -215,7 +215,9 @@ async def test_a_successful_empty_order_query_remains_empty(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [None, "linked", "partial", "session", "keep-gone"])
+@pytest.mark.parametrize(
+    "change", [None, "working-status", "pending", "linked", "partial", "session", "keep-gone"]
+)
 async def test_selected_stop_cancel_uses_exact_raw_order_and_rechecks_at_send(change):
     from qat.config import Settings
     from qat.data.broker.adapter import SelectedStopRefused
@@ -237,6 +239,10 @@ async def test_selected_stop_cancel_uses_exact_raw_order_and_rechecks_at_send(ch
     adapter.settings = Settings(_env_file=None, ibkr_account_id="DUQ200898", ibkr_client_id=1)
     adapter.read_only = False
     adapter._open_order_session_id = 8 if change == "session" else 7
+    if change == "working-status":
+        selected.orderStatus.status = "Submitted"
+    if change == "pending":
+        selected.orderStatus.status = "PendingSubmit"
     if change == "linked":
         selected.order.parentId = 99
     if change == "partial":
@@ -244,7 +250,7 @@ async def test_selected_stop_cancel_uses_exact_raw_order_and_rechecks_at_send(ch
     if change == "keep-gone":
         rows.remove(retained)
 
-    if change is None:
+    if change in {None, "working-status"}:
         await adapter.cancel_selected_stop(expected_selected, expected_retained, 7)
         assert calls == [selected.order]
     else:

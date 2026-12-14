@@ -1,4 +1,4 @@
-"""Decision-only paper order evidence. The two request names require separate approval."""
+"""Decision-only paper order evidence. Each request requires separate approval."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime, time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -58,14 +59,34 @@ from scripts.a02_paper_gateway_evidence import (  # noqa: E402
 APPROVALS = {
     "explicit-zero": "A02 paper Gateway explicit-zero evidence",
     "linked": "A02 paper linked and owner-client cancellation",
+    "close-only": "A02 paper close existing BHP holding",
 }
 CONTROLLER, ORIGIN = 100, 101
+_CLOSE_CON_ID = 4036812
+_CLOSE_KEEPER_ID = 1692346938
+_CLOSE_KEEPER_PRICE = 54.02
+# Fingerprint the archived fixture order without publishing its reference.
+_CLOSE_KEEPER_REF = "f5cde9a0e9e013e6400c63104455cb63362468e56438bb55c1eb6f53923716bc"
 _DELAYED_MARKET_DATA = 3
 _QUOTE_TIMEOUT = 15.0
 _STABLE = {"Submitted", "PreSubmitted"}
 _TERMINAL = {"Filled", "Cancelled", "ApiCancelled"}
 _CLOSE_CUTOFF = time(15, 45)
 _SYDNEY = ZoneInfo("Australia/Sydney")
+
+
+def _close_seconds_remaining() -> float:
+    now = datetime.now(_SYDNEY)
+    cutoff = datetime.combine(now.date(), _CLOSE_CUTOFF, tzinfo=_SYDNEY)
+    return (cutoff - now).total_seconds()
+
+
+def _require_close_window(minimum_seconds: float) -> None:
+    if _close_seconds_remaining() <= minimum_seconds:
+        raise ValueError("Insufficient time to verify the close before 15:45 Sydney.")
+    session = session_for("ASX")
+    if session.trading_state != "continuous" or (session.seconds_to_close or 0) < 120:
+        raise ValueError("A continuous ASX session with two minutes remaining is required.")
 
 
 async def run_explicit_zero(fixture: Any) -> None:
@@ -137,11 +158,14 @@ class PaperOrders:
         if len(rows) != 1 or self.contract.conId <= 0:
             raise ValueError("The approved ASX paper contract could not be qualified.")
 
-    async def _read(self, label: str) -> dict[str, Any]:
+    async def _read(self, label: str, *, account_wide: bool = False) -> dict[str, Any]:
         self.require_account(self.client)
         if {"openOrders", "positions"}.intersection(self.client.wrapper._futures):
             raise ValueError("An earlier fixture book request is still pending.")
-        evidence = await capture(self.client, self.contract.conId)
+        evidence = await (
+            capture(self.client, self.contract.conId, account_wide=True)
+            if account_wide else capture(self.client, self.contract.conId)
+        )
         self.require_account(self.client)
         self.write(label, evidence)
         return evidence
@@ -226,6 +250,8 @@ class PaperOrders:
                 "transmit": order.transmit,
             },
         )
+        if close and _close_seconds_remaining() <= 0:
+            raise ValueError("The Sydney fixture cutoff passed before the sale.")
         self.issued_generation[order.orderRef] = generation
         self.issued.append((client, owner_id, order))
         trade = client.placeOrder(self.contract, order)
@@ -467,13 +493,16 @@ class PaperOrders:
             result.append(replace(trade, contract=contract, order=order, orderStatus=status))
         return result
 
+    async def _fresh_completed_orders(self, client: IB) -> list[Trade]:
+        if "completedOrders" in client.wrapper._futures:
+            raise ValueError("An earlier fixture completed-order request is still pending.")
+        return await asyncio.wait_for(asyncio.shield(client.reqCompletedOrdersAsync(False)), 4)
+
     async def _order_evidence(
         self, client: IB, owner: int, order: Order
     ) -> tuple[Trade | None, Trade | None]:
         await self._ensure_connected(client, owner)
-        if "completedOrders" in client.wrapper._futures:
-            raise ValueError("An earlier fixture completed-order request is still pending.")
-        completed = await asyncio.wait_for(asyncio.shield(client.reqCompletedOrdersAsync(False)), 4)
+        completed = await self._fresh_completed_orders(client)
         # Read current wire terms last. Do not await another request between
         # validating the current order and sending an authorized cancellation.
         working = await self._fresh_open_orders(client)
@@ -562,7 +591,6 @@ class PaperOrders:
             or order.parentId != 0
             or order.parentPermId != 0
             or bool(order.ocaGroup)
-            or order.ocaType != 0
             or order.tif != "DAY"
             or order.totalQuantity != QUANTITY
             or not math.isfinite(order.auxPrice)
@@ -704,6 +732,128 @@ class PaperOrders:
         ):
             raise ValueError("The closing fill and flat paper book could not both be confirmed.")
 
+    async def _close_book(self, label: str, quantity: int) -> dict[str, Any]:
+        book = await self._read(label, account_wide=True)
+        holding = self._close_holding(book)
+        if (holding if holding is not None else 0) != quantity or any(
+            row["con_id"] != self.contract.conId and row["quantity"] != 0
+            for row in (*book["positions_callbacks"], *book["positions_cache"])
+        ):
+            raise ValueError("The completed account book does not match the approved holding.")
+        return book
+
+    def _close_holding(self, book: dict[str, Any]) -> float | None:
+        scoped = {
+            key: [row for row in book[key] if row["con_id"] == self.contract.conId]
+            for key in ("positions_callbacks", "positions_cache")
+        }
+        if not scoped["positions_callbacks"]:
+            if any(row["quantity"] != 0 for row in scoped["positions_cache"]):
+                raise ValueError("The position cache contradicts the omitted BHP holding.")
+            return None
+        return self._verified_holding(scoped)
+
+    async def _confirm_close_keeper_cancel(self, keeper: Order) -> None:
+        for attempt in range(4):
+            completed = await self._fresh_completed_orders(self.client)
+            terminals = [row for row in completed if row.order.permId == _CLOSE_KEEPER_ID]
+            if terminals:
+                if (
+                    len(terminals) != 1
+                    or not self._is_issued_trade(terminals[0], CONTROLLER, keeper, terminal=True)
+                    or terminals[0].orderStatus.status not in {"Cancelled", "ApiCancelled"}
+                    or terminals[0].order.filledQuantity != 0
+                ):
+                    raise ValueError("The keeper is not confirmed cancelled with zero fills.")
+                self.write(
+                    "close-keeper-terminal",
+                    {"perm_id": _CLOSE_KEEPER_ID, "status": terminals[0].orderStatus.status,
+                     "filled": terminals[0].order.filledQuantity},
+                )
+                return
+            if attempt < 3:
+                await asyncio.sleep(0.4)
+        raise ValueError("The broker did not confirm the keeper cancellation.")
+
+    async def close_existing(self) -> None:
+        if self.contract.conId != _CLOSE_CON_ID:
+            raise ValueError("The qualified contract differs from the approved BHP contract.")
+        before = await self._close_book("close-before", QUANTITY)
+        if [row["perm_id"] for row in before["orders"]] != [_CLOSE_KEEPER_ID]:
+            raise ValueError("The approved keeper is not the only order in the paper account.")
+        orders = await self._fresh_open_orders(self.client)
+        if len(orders) != 1:
+            raise ValueError("The fresh wire book must contain only the approved keeper.")
+        row = orders[0]
+        keeper = row.order
+        self.keeper_order = keeper
+        self.keeper_id = _CLOSE_KEEPER_ID
+        self.keeper_price = _CLOSE_KEEPER_PRICE
+        if (
+            not self._is_issued_trade(row, CONTROLLER, keeper)
+            or keeper.permId != _CLOSE_KEEPER_ID
+            or keeper.orderId <= 0
+            or sha256(keeper.orderRef.encode()).hexdigest() != _CLOSE_KEEPER_REF
+            or self._keeper_remaining_size(row) != QUANTITY
+            or row.orderStatus.filled != 0
+        ):
+            raise ValueError("The keeper's fresh wire identity or terms differ from approval.")
+        self.require_account(self.client)
+        if self.client.client.clientId != CONTROLLER:
+            raise ValueError("Only the original owning client may cancel the keeper.")
+        _require_close_window(85)
+        self.write(
+            "close-keeper-cancel-intent",
+            {
+                "client_id": CONTROLLER,
+                "perm_id": keeper.permId,
+                "order_id": keeper.orderId,
+                "con_id": row.contract.conId,
+                "account": keeper.account,
+                "type": keeper.orderType,
+                "side": keeper.action,
+                "quantity": keeper.totalQuantity,
+                "remaining": row.orderStatus.remaining,
+                "filled": row.orderStatus.filled,
+                "status": row.orderStatus.status,
+                "price": keeper.auxPrice,
+                "tif": keeper.tif,
+                "oca_group": keeper.ocaGroup,
+                "oca_type": keeper.ocaType,
+            },
+        )
+        _require_close_window(85)
+        self.client.cancelOrder(keeper)
+        await self._confirm_close_keeper_cancel(keeper)
+
+        handoff = await self._close_book("close-after-keeper", QUANTITY)
+        if handoff["orders"] or any(
+            fill["perm_id"] == _CLOSE_KEEPER_ID for fill in handoff["executions"]
+        ):
+            raise ValueError("Orders or a keeper fill remain after the cancel. No sale was sent.")
+        if await self._fresh_open_orders(self.client):
+            raise ValueError("An order appeared before the close sale. No sale was sent.")
+        _require_close_window(1)
+        sale = MarketOrder("SELL", QUANTITY, account=ACCOUNT, tif="DAY", orderRef=uuid4().hex)
+        perm_id = await self._wait(self._place(self.client, sale, close=True), market=True)
+        flat = await self._close_book("final-book", 0)
+        fills = [fill for fill in flat["executions"] if fill["perm_id"] == perm_id]
+        if (
+            flat["orders"]
+            or any(
+                not fill["execution_id"] or fill["side"] not in {"SLD", "SELL"}
+                or not math.isfinite(fill["quantity"]) or fill["quantity"] <= 0
+                for fill in fills
+            )
+            or len({fill["execution_id"] for fill in fills}) != len(fills)
+            or sum(fill["quantity"] for fill in fills) != QUANTITY
+        ):
+            raise ValueError("The closing fill and flat paper book could not both be confirmed.")
+        if _close_seconds_remaining() <= 0:
+            raise ValueError("The flat result was not verified before 15:45 Sydney.")
+        self.last_quantity = 0
+        self.write("last-verified-holding", self.last_quantity)
+
     async def finish(self, *, linked: bool) -> None:
         if not self.issued:
             return
@@ -779,6 +929,30 @@ class PaperOrders:
 async def execute_fixture(
     fixture: PaperOrders, request: str, prices: tuple[float | None, ...]
 ) -> None:
+    if request == "close-only":
+        try:
+            _require_close_window(85)
+            async with asyncio.timeout(_close_seconds_remaining()):
+                await fixture.start()
+                await fixture.close_existing()
+        except Exception as exc:
+            fixture.write("fixture-failure", {"reason": str(exc), "holding": fixture.last_quantity})
+            if fixture.client.isConnected() and fixture.contract.conId == _CLOSE_CON_ID:
+                try:
+                    final = await fixture._read("final-book", account_wide=True)
+                    if fixture._close_holding(final) is None:
+                        fixture.write("final-holding-omitted", True)
+                    fixture.write("last-verified-holding", fixture.last_quantity)
+                except Exception as read_error:
+                    fixture.write(
+                        "final-book-unavailable",
+                        {"reason": str(read_error), "last_verified_holding": fixture.last_quantity},
+                    )
+            raise
+        finally:
+            fixture.client.disconnect()
+        return
+
     try:
         await fixture.start()
         if request == "linked":
@@ -837,7 +1011,16 @@ def main() -> int:
         if args.request == "linked"
         else " then one 20-share market SELL. No stop is placed. The successful end state is flat."
     )
-    print(f"{args.approval}\nPaper account {ACCOUNT}, BHP.AX: one 20-share market BUY" + extra)
+    if args.request == "close-only":
+        if any(value is not None for value in prices):
+            parser.error("The existing keeper price is pinned for this approval.")
+        print(
+            f"{args.approval}\nPaper account {ACCOUNT}, BHP.AX: cancel keeper {_CLOSE_KEEPER_ID} "
+            f"(20 shares at AUD {_CLOSE_KEEPER_PRICE:.2f}) through client {CONTROLLER}, then "
+            "sell 20 shares once at market and verify flat before 15:45 Sydney."
+        )
+    else:
+        print(f"{args.approval}\nPaper account {ACCOUNT}, BHP.AX: one 20-share market BUY" + extra)
     if (
         input("Trading must remain suspended. Authorize this exact fixture? Type APPROVE: ")
         != "APPROVE"
@@ -861,12 +1044,25 @@ def main() -> int:
             handle.flush()
             os.fsync(handle.fileno())
 
-        write("approval", {"name": args.approval, "commit": commit, "account": ACCOUNT})
+        write(
+            "approval",
+            {
+                "name": args.approval,
+                "commit": commit,
+                "account": ACCOUNT,
+                "decision": "APPROVE",
+                "host": HOST,
+                "port": PORT,
+                "client_id": CONTROLLER,
+            },
+        )
         state.mkdir(exist_ok=False)
         fixture = PaperOrders(write, state)
 
         try:
             with ApplicationLock():
+                if args.request == "close-only":
+                    write("application-lock-acquired", {"ds_attested_trading_suspended": True})
                 asyncio.run(execute_fixture(fixture, args.request, prices))
         except Exception as exc:
             write("stopped", {"reason": str(exc), "last_verified_holding": fixture.last_quantity})

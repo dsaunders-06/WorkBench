@@ -74,7 +74,11 @@ from qat.data.symbols import from_ibkr
 from qat.domain.bus import EventBus
 from qat.domain.events import BrokerOrderIdResolvedEvent, KillSwitchEvent, OrderRejectedEvent
 from qat.domain.oms.closed_recovery import ClosingExecution
-from qat.domain.oms.duplicate_stop_resolution import is_sell_stop, validate_cancel_effects
+from qat.domain.oms.duplicate_stop_resolution import (
+    is_sell_stop,
+    same_working_order,
+    validate_cancel_effects,
+)
 from qat.domain.oms.exit_recovery import ExitRecovery
 from qat.domain.oms.resting_orders import TERMINAL_STATUSES, WORKING_STATUSES
 
@@ -2136,7 +2140,11 @@ class IBAdapter:
             async with self._open_orders_gate():
                 scoped = await self._call(own(), "owner client open orders")
             own_orders = [self._order_row(trade) for trade in scoped]
-            if any(own_orders.count(order) != 1 for order in selected):
+            if any(
+                len(matches := [row for row in own_orders if row.perm_id == order.perm_id]) != 1
+                or not same_working_order(matches[0], order)
+                for order in selected
+            ):
                 raise SelectedStopRefused(
                     "The owner connection did not confirm all selected orders."
                 )
@@ -2163,13 +2171,18 @@ class IBAdapter:
         raw = list(read_trades())
         live = [self._order_row(trade) for trade in raw]
         targets = []
+        matched_selected = []
         for expected in (*selected, retained):
             matches = [
                 (order, trade)
                 for order, trade in zip(live, raw, strict=True)
                 if order.perm_id == expected.perm_id
             ]
-            if len(matches) != 1 or matches[0][0] != expected:
+            is_selected = expected.perm_id in selected_ids
+            if len(matches) != 1 or (
+                not same_working_order(matches[0][0], expected)
+                if is_selected else matches[0][0] != expected
+            ):
                 raise SelectedStopRefused(
                     "A selected order or the retained stop changed before cancellation."
                 )
@@ -2186,9 +2199,10 @@ class IBAdapter:
                 )
             ):
                 raise SelectedStopRefused("A partially filled or non-working order cannot be used.")
-            if expected.perm_id in selected_ids:
+            if is_selected:
+                matched_selected.append(matches[0][0])
                 targets.append(matches[0][1].order)
-        validate_cancel_effects(live, selected, retained, retained.quantity)
+        validate_cancel_effects(live, tuple(matched_selected), retained, retained.quantity)
         try:
             self._require_open_order_sync(session=session)
         except ConnectionError as exc:
@@ -2197,9 +2211,12 @@ class IBAdapter:
             self._require_open_order_sync(session=session)
             if index:
                 latest = [self._order_row(trade) for trade in read_trades()]
-                if any(
-                    [order for order in latest if order.perm_id == item.perm_id] != [item]
-                    for item in (expected, retained)
+                matches = [order for order in latest if order.perm_id == expected.perm_id]
+                if (
+                    len(matches) != 1
+                    or not same_working_order(matches[0], expected)
+                    or [order for order in latest if order.perm_id == retained.perm_id]
+                    != [retained]
                 ):
                     raise RuntimeError("An order changed after an earlier cancellation was sent.")
             self.ib_client.cancelOrder(leg)

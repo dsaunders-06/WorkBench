@@ -132,7 +132,9 @@ async def startup(report: dict[str, Any]) -> None:
             client.disconnect()
 
 
-async def capture(client: PaperEvidenceClient, con_id: int) -> dict[str, Any]:
+async def capture(
+    client: PaperEvidenceClient, con_id: int, *, account_wide: bool = False
+) -> dict[str, Any]:
     if not client.isConnected():
         raise ConnectionError("The evidence session disconnected.")
     clock = monotonic()
@@ -147,17 +149,35 @@ async def capture(client: PaperEvidenceClient, con_id: int) -> dict[str, Any]:
         "positions_callbacks": [
             {"account": pos.account, "con_id": pos.contract.conId, "quantity": pos.position}
             for pos in positions
-            if pos.contract.conId == con_id
+            if account_wide or pos.contract.conId == con_id
         ],
         "positions_cache": [
             {"account": pos.account, "con_id": pos.contract.conId, "quantity": pos.position}
             for pos in client.positions()
-            if pos.contract.conId == con_id
+            if account_wide or pos.contract.conId == con_id
         ],
         "orders": [
-            {"perm_id": trade.order.permId, "status": trade.orderStatus.status}
+            {
+                "perm_id": trade.order.permId,
+                "status": trade.orderStatus.status,
+                **(
+                    {
+                        "account": trade.order.account,
+                        "con_id": trade.contract.conId,
+                        "symbol": trade.contract.symbol,
+                        "client_id": trade.order.clientId,
+                        "order_id": trade.order.orderId,
+                        "side": trade.order.action,
+                        "type": trade.order.orderType,
+                        "quantity": trade.order.totalQuantity,
+                        "remaining": trade.orderStatus.remaining,
+                        "filled": trade.orderStatus.filled,
+                    }
+                    if account_wide else {}
+                ),
+            }
             for trade in orders
-            if trade.contract.conId == con_id
+            if account_wide or trade.contract.conId == con_id
         ],
         "executions": [
             {
