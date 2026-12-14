@@ -725,6 +725,7 @@ async def test_linked_quote_uses_only_evidence_from_its_snapshot(
         ("sale unconfirmed", ["cancel", "sell"]),
         ("omitted holding without sale evidence", ["cancel", "sell"]),
         ("not flat", ["cancel", "sell"]),
+        ("order appeared during final proof", ["cancel", "sell"]),
     ],
 )
 async def test_close_only_uses_one_owned_cancel_and_one_sale(tmp_path, monkeypatch, fault, effects):
@@ -802,6 +803,8 @@ async def test_close_only_uses_one_owned_cancel_and_one_sale(tmp_path, monkeypat
         return Trade(contract, order, status)
 
     async def raw_orders(_client):
+        if actions == ["cancel", "sell"]:
+            return [working] if fault == "order appeared during final proof" else []
         if actions:
             return [working] if fault == "order appeared before sale" else []
         if fault == "wire terms changed":

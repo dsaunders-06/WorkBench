@@ -849,6 +849,14 @@ class PaperOrders:
             or sum(fill["quantity"] for fill in fills) != QUANTITY
         ):
             raise ValueError("The closing fill and flat paper book could not both be confirmed.")
+        remaining = await self._fresh_open_orders(self.client)
+        self.require_account(self.client)
+        self.write(
+            "close-final-open-orders",
+            [{"perm_id": row.order.permId, "status": row.orderStatus.status} for row in remaining],
+        )
+        if remaining:
+            raise ValueError("A working order appeared during final close verification.")
         if _close_seconds_remaining() <= 0:
             raise ValueError("The flat result was not verified before 15:45 Sydney.")
         self.last_quantity = 0
