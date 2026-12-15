@@ -61,6 +61,7 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = [".agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -68,6 +69,7 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.black]
 line-length = 100
 target-version = ["py312"]
+extend-exclude = '/\.agents/'
 
 [tool.mypy]
 python_version = "3.12"
