@@ -104,6 +104,13 @@ In the Risk Console, the operator sees each stop's broker permanent ID, quantity
 
 Before transmission QAT checks the selected stop against a fresh account-wide order book and a completed position request in the same session. It refuses a stale or partly filled choice, a missing or inadequately sized survivor, and any linked cancellation it cannot isolate. The single-stop action can be used while halted. It leaves the halt and quarantine in place. QAT checks broker cancellation evidence and confirms exactly one matching covering stop. If it cannot, it retains the alert, trips the switch and offers a read-only recheck. The append-only local journal records the shown orders, decision and evidence for each operator action, and restores pending alerts on restart.
 
+A retained stop may move between `Submitted` and `PreSubmitted` at send time
+or between cancellations. Each check requires one live record for that
+permanent ID and identical order terms. The projected book must still contain
+exactly one covering sell stop. If the retained order changes terms or leaves
+those working states, QAT refuses before any send or stops the batch after an
+earlier send and marks the result uncertain.
+
 ## IBKR ownership for individual protective cancellations
 
 IBKR's individual API cancellation uses the client ID that owns the order. An account-wide order view or the master client ID supplies visibility. An order owned by a different positive API client ID can be handled from that original client ID on the same Gateway username when the ID is available. QAT uses a temporary owning connection and checks the scoped order snapshot, permanent identity, account and contract before sending. It refuses unavailable owners or a batch with no common owning client session. [IBKR individual cancellation](https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order) · [IBKR account-wide and client-scoped reads](https://interactivebrokers.github.io/tws-api/open_orders.html)

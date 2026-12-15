@@ -3,11 +3,15 @@
 import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+from ib_async import Contract, Order, OrderStatus, Trade
 
 from qat.config import Settings
 from qat.data.broker.adapter import Position, RestingOrder
+from qat.data.broker.ib_adapter import IBAdapter
+from qat.data.broker.ib_translate import from_ib_open_order
 from qat.data.broker.mock_broker import MockBroker
 from qat.domain.bus import EventBus
 from qat.domain.oms.oms import OMS
@@ -416,6 +420,135 @@ async def test_request_c_target_can_change_working_status_only(tmp_path, change,
         assert broker.orders == [keeper]
     else:
         assert broker.sent == []
+
+
+def wire_sell(perm_id, *, kind="STP", group="", status="Submitted", quantity=10):
+    return Trade(
+        contract=Contract(symbol="AAA", conId=123),
+        order=Order(
+            account="DU000000",
+            clientId=1,
+            orderId=perm_id,
+            permId=perm_id,
+            action="SELL",
+            orderType=kind,
+            totalQuantity=quantity,
+            auxPrice=90 if kind == "STP" else 0,
+            lmtPrice=110 if kind == "LMT" else 0,
+            ocaGroup=group,
+            ocaType=1 if group else 0,
+            tif="DAY",
+        ),
+        orderStatus=OrderStatus(status=status, remaining=quantity, filled=0),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["send", "between"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "submit",
+        "presubmit",
+        "price",
+        "quantity",
+        "oca-group",
+        "oca-type",
+        "order-type",
+        "tif",
+        "pending",
+        "duplicate-perm-id",
+    ],
+)
+async def test_retained_stop_revalidation_uses_live_broker_terms(tmp_path, stage, change):
+    oms, broker = make_oms(tmp_path)
+    initial_status = "PreSubmitted" if change == "submit" else "Submitted"
+    kept = wire_sell(11, status=initial_status)
+    live = [kept, wire_sell(22, group="extra"), wire_sell(33, kind="LMT", group="extra")]
+
+    def change_kept_order():
+        if change in {"submit", "presubmit", "pending"}:
+            kept.orderStatus.status = {
+                "submit": "Submitted",
+                "presubmit": "PreSubmitted",
+                "pending": "PendingSubmit",
+            }[change]
+        elif change == "quantity":
+            kept.order.totalQuantity = kept.orderStatus.remaining = 9
+        elif change == "duplicate-perm-id":
+            live.append(wire_sell(11, kind="LMT", status="Cancelled"))
+        else:
+            attr, value = {
+                "price": ("auxPrice", 91),
+                "oca-group": ("ocaGroup", "new-group"),
+                "oca-type": ("ocaType", 3),
+                "order-type": ("orderType", "STP LMT"),
+                "tif": ("tif", "GTC"),
+            }[change]
+            setattr(kept.order, attr, value)
+
+    async def open_orders():
+        return [from_ib_open_order(trade) for trade in live]
+
+    def open_trades():
+        if stage == "send" and not broker.sent:
+            change_kept_order()
+        return live
+
+    def cancel(order):
+        trade = next(trade for trade in live if trade.order is order)
+        broker.sent.append(order.permId)
+        live.remove(trade)
+        broker.cancelled.append(replace(from_ib_open_order(trade), status="Cancelled"))
+        if stage == "between" and len(broker.sent) == 1:
+            change_kept_order()
+
+    client = SimpleNamespace(isConnected=lambda: True, openTrades=open_trades, cancelOrder=cancel)
+    adapter = IBAdapter.__new__(IBAdapter)
+    adapter.ib_client = client
+    adapter.read_only = False
+    adapter.settings = Settings(_env_file=None, ibkr_account_id="DU000000", ibkr_client_id=1)
+    adapter._open_order_session_id = broker.session
+    broker.open_orders = open_orders
+    broker.cancel_selected_orders = adapter.cancel_selected_orders
+    alert = await alert_for(oms)
+
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33), keep_perm_id=11
+    )
+
+    if change in {"submit", "presubmit"}:
+        assert "were confirmed" in result
+        assert broker.sent == [22, 33]
+        assert [row["result"] for row in audit(tmp_path)] == ["authorized", "confirmed"]
+        assert not oms.kill_switch.tripped
+    elif stage == "send":
+        assert "changed before cancellation" in result
+        assert broker.sent == []
+        assert [row["result"] for row in audit(tmp_path)] == ["authorized", "refused"]
+        assert not oms.kill_switch.tripped
+    else:
+        assert "changed after an earlier cancellation was sent" in result
+        assert broker.sent == [22]
+        assert [row["result"] for row in audit(tmp_path)] == ["authorized", "uncertain"]
+        assert oms.kill_switch.tripped
+
+
+@pytest.mark.asyncio
+async def test_second_remaining_sell_stop_appearing_after_preview_is_refused(tmp_path):
+    oms, broker = make_oms(tmp_path)
+    alert = await alert_for(oms)
+    # Keep the total under the quantity tolerance so the one-stop check decides.
+    broker.orders.append(stop(33, 0.0000005))
+
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22,), keep_perm_id=11
+    )
+
+    assert "exactly one covering stop" in result
+    assert broker.sent == []
+    assert [row["result"] for row in audit(tmp_path)] == ["refused"]
+    assert not oms.kill_switch.tripped
 
 
 @pytest.mark.asyncio

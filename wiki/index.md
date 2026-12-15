@@ -20,3 +20,4 @@
 - 14 December 2026 — [Request C delayed quote evidence](../docs/reviews/a02-paper-gateway-evidence-plan.md#request-c--a02-paper-linked-and-owner-client-cancellation)- 14 December 2026 — [Request C working-state recheck and close-only recovery](architecture.md#request-c-working-state-recheck-and-close-only-recovery)
 - 15 December 2026 — [Flex XML validation for closed recovery](architecture.md#closed-recovery-and-paper-evidence)
 - 15 December 2026 — [A02 dependency compatibility bounds](architecture.md#a02-dependency-compatibility-bounds)
+- 16 December 2026 — [Retained stop working-state revalidation](architecture.md#duplicate-protective-stops)

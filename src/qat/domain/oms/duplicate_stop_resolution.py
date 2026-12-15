@@ -156,7 +156,12 @@ def validate_cancel_effects(
         raise SelectedStopRefused(
             "Remaining sell quantity would exceed the holding. Select each excess order."
         )
-    if [order for order in sells if is_sell_stop(order)] != [retained]:
+    stops = [order for order in sells if is_sell_stop(order)]
+    if (
+        len(stops) != 1
+        or _find(orders, retained.perm_id) is None
+        or not same_working_order(stops[0], retained)
+    ):
         raise SelectedStopRefused("The action must leave exactly one covering stop.")
     if any(
         order.oca_group and peer.oca_group == order.oca_group and peer.account == order.account

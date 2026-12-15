@@ -2180,11 +2180,7 @@ class IBAdapter:
                 if order.perm_id == expected.perm_id
             ]
             is_selected = expected.perm_id in selected_ids
-            if len(matches) != 1 or (
-                not same_working_order(matches[0][0], expected)
-                if is_selected
-                else matches[0][0] != expected
-            ):
+            if len(matches) != 1 or not same_working_order(matches[0][0], expected):
                 raise SelectedStopRefused(
                     "A selected order or the retained stop changed before cancellation."
                 )
@@ -2214,11 +2210,12 @@ class IBAdapter:
             if index:
                 latest = [self._order_row(trade) for trade in read_trades()]
                 latest_matches = [order for order in latest if order.perm_id == expected.perm_id]
+                retained_matches = [order for order in latest if order.perm_id == retained.perm_id]
                 if (
                     len(latest_matches) != 1
                     or not same_working_order(latest_matches[0], expected)
-                    or [order for order in latest if order.perm_id == retained.perm_id]
-                    != [retained]
+                    or len(retained_matches) != 1
+                    or not same_working_order(retained_matches[0], retained)
                 ):
                     raise RuntimeError("An order changed after an earlier cancellation was sent.")
             self.ib_client.cancelOrder(leg)
