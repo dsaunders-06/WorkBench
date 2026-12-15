@@ -20,7 +20,7 @@ dependencies = [
     "tzdata>=2024.1",
     "hmmlearn>=0.3",
     "scikit-learn>=1.4",
-    "ib_async>=2.0",
+    "ib_async>=2.0,<3",
     "anthropic>=0.119",
     "pyqtgraph>=0.13",
     # Real market data (M14). Free and unofficial: rate-limited, sparse on
@@ -44,7 +44,7 @@ dev = [
     "invoke>=2.2",
     "types-requests>=2.32",
     "types-defusedxml>=0.7,<0.8",
-    "pandas-stubs>=2.2",
+    "pandas-stubs>=2.2,<3.1.2.261202",
     "pytest-cov>=5.0",
     "pyinstaller>=6.0",
     # scripts/build_manual.py regenerates the Word user manual from the running

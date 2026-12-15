@@ -154,3 +154,18 @@ completed cancellation evidence with zero fills, and rechecks the holding and
 order book before one market sale. If the account-wide final book omits BHP, the
 completed sale must independently prove the 20 shares closed. The mode records
 the last verified holding on failure. [Paper evidence runbook](../docs/reviews/a02-paper-gateway-evidence-plan.md#close-only-approval-for-the-existing-request-c-holding)
+
+## A02 dependency compatibility bounds
+
+- `ib_async>=2.0,<3` keeps the translator on the 2.x order API. Version 3.1.0
+  exposes `LimitOrder` through `ib_async` and `ib_async.ordertypes`, so the
+  translator's import from `ib_async.order` fails. [Upstream changelog](https://ib-api-reloaded.github.io/ib_async/changelog.html)
+- `pandas-stubs>=2.2,<3.1.2.261202` excludes the first failing published stub
+  release. With 3.1.2.261202, mypy infers `Any` for `pd.Timestamp(ts)` in
+  `bars.py` and reports `no-any-return` in `as_utc`. Stubs 3.1.0.261029
+  preserve the `Timestamp` and `datetime` types with the same pandas and
+  mypy versions. Changing mypy to 2.3.0 or pandas to 3.0.5 alone leaves
+  the error.
+
+Both bounds have the same review condition. Review after A02 release, together
+with a weekly newer-versions CI check and an ib_async 3 evaluation.
