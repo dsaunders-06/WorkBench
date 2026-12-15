@@ -2205,19 +2205,51 @@ class IBAdapter:
             self._require_open_order_sync(session=session)
         except ConnectionError as exc:
             raise SelectedStopRefused(str(exc)) from exc
+        selected_by_id = {order.perm_id: order for order in selected}
         for index, (expected, leg) in enumerate(zip(selected, targets, strict=True)):
             self._require_open_order_sync(session=session)
             if index:
-                latest = [self._order_row(trade) for trade in read_trades()]
-                latest_matches = [order for order in latest if order.perm_id == expected.perm_id]
-                retained_matches = [order for order in latest if order.perm_id == retained.perm_id]
-                if (
-                    len(latest_matches) != 1
-                    or not same_working_order(latest_matches[0], expected)
-                    or len(retained_matches) != 1
-                    or not same_working_order(retained_matches[0], retained)
-                ):
-                    raise RuntimeError("An order changed after an earlier cancellation was sent.")
+                try:
+                    latest = [self._order_row(trade) for trade in read_trades()]
+                    latest_matches = [
+                        order for order in latest if order.perm_id == expected.perm_id
+                    ]
+                    retained_matches = [
+                        order for order in latest if order.perm_id == retained.perm_id
+                    ]
+                    if (
+                        len(latest_matches) != 1
+                        or not same_working_order(latest_matches[0], expected)
+                        or len(retained_matches) != 1
+                        or not same_working_order(retained_matches[0], retained)
+                    ):
+                        raise RuntimeError(
+                            "An order changed after an earlier cancellation was sent."
+                        )
+                    latest_selected = tuple(
+                        order for order in latest if order.perm_id in selected_by_id
+                    )
+                    if len({order.perm_id for order in latest_selected}) != len(latest_selected):
+                        raise SelectedStopRefused("The latest book contains a duplicate selection.")
+                    for order in latest_selected:
+                        original = selected_by_id[order.perm_id]
+                        if (
+                            order.account != original.account
+                            or order.con_id != original.con_id
+                            or order.owner_client_id != original.owner_client_id
+                            or order.broker_order_id != original.broker_order_id
+                            or order.order_ref != original.order_ref
+                        ):
+                            raise SelectedStopRefused(
+                                "A selected order has changed broker identity."
+                            )
+                    validate_cancel_effects(
+                        latest, latest_selected, retained_matches[0], retained.quantity
+                    )
+                except SelectedStopRefused as exc:
+                    raise RuntimeError(
+                        "The order book changed after an earlier cancellation was sent."
+                    ) from exc
             self.ib_client.cancelOrder(leg)
 
     async def cancel_order(self, order_id: str) -> Order:

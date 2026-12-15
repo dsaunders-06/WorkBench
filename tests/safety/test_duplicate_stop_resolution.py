@@ -443,6 +443,21 @@ def wire_sell(perm_id, *, kind="STP", group="", status="Submitted", quantity=10)
     )
 
 
+def use_wire_cancellations(broker, live, open_trades, cancel):
+    async def open_orders():
+        return [from_ib_open_order(trade) for trade in live]
+
+    client = SimpleNamespace(isConnected=lambda: True, openTrades=open_trades, cancelOrder=cancel)
+    adapter = IBAdapter.__new__(IBAdapter)
+    adapter.ib_client = client
+    adapter.read_only = False
+    adapter.settings = Settings(_env_file=None, ibkr_account_id="DU000000", ibkr_client_id=1)
+    adapter._open_order_session_id = broker.session
+    broker.open_orders = open_orders
+    broker.cancel_selected_orders = adapter.cancel_selected_orders
+    return adapter
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["send", "between"])
 @pytest.mark.parametrize(
@@ -487,9 +502,6 @@ async def test_retained_stop_revalidation_uses_live_broker_terms(tmp_path, stage
             }[change]
             setattr(kept.order, attr, value)
 
-    async def open_orders():
-        return [from_ib_open_order(trade) for trade in live]
-
     def open_trades():
         if stage == "send" and not broker.sent:
             change_kept_order()
@@ -503,14 +515,7 @@ async def test_retained_stop_revalidation_uses_live_broker_terms(tmp_path, stage
         if stage == "between" and len(broker.sent) == 1:
             change_kept_order()
 
-    client = SimpleNamespace(isConnected=lambda: True, openTrades=open_trades, cancelOrder=cancel)
-    adapter = IBAdapter.__new__(IBAdapter)
-    adapter.ib_client = client
-    adapter.read_only = False
-    adapter.settings = Settings(_env_file=None, ibkr_account_id="DU000000", ibkr_client_id=1)
-    adapter._open_order_session_id = broker.session
-    broker.open_orders = open_orders
-    broker.cancel_selected_orders = adapter.cancel_selected_orders
+    use_wire_cancellations(broker, live, open_trades, cancel)
     alert = await alert_for(oms)
 
     result = await oms.resolve_duplicate_stop(
@@ -532,6 +537,133 @@ async def test_retained_stop_revalidation_uses_live_broker_terms(tmp_path, stage
         assert broker.sent == [22]
         assert [row["result"] for row in audit(tmp_path)] == ["authorized", "uncertain"]
         assert oms.kill_switch.tripped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arrival_after", "extra_group", "selected", "missing_wire_terms"),
+    [
+        (1, "", (22, 33), False),
+        (1, "extra", (22, 33), False),
+        (2, "", (22, 33, 44), False),
+        (1, "", (22, 33), True),
+    ],
+    ids=["unrelated-stop", "oca-peer", "extra-stop-before-third-send", "missing-wire-terms"],
+)
+async def test_later_cancel_refuses_a_new_stop_in_projected_book(
+    tmp_path, arrival_after, extra_group, selected, missing_wire_terms
+):
+    oms, broker = make_oms(tmp_path)
+    live = [wire_sell(11), wire_sell(22, group="extra")]
+    live.extend(wire_sell(perm_id, kind="LMT", group="extra") for perm_id in selected[1:])
+
+    def cancel(order):
+        trade = next(trade for trade in live if trade.order is order)
+        broker.sent.append(order.permId)
+        live.remove(trade)
+        broker.cancelled.append(replace(from_ib_open_order(trade), status="Cancelled"))
+        if len(broker.sent) == arrival_after:
+            live.append(wire_sell(55, group=extra_group))
+
+    adapter = use_wire_cancellations(broker, live, lambda: live, cancel)
+    if missing_wire_terms:
+        adapter._wire_order_terms = {
+            (trade.order.clientId, trade.order.orderId, trade.order.permId): (
+                trade.order,
+                trade.contract,
+                trade.orderStatus.status,
+            )
+            for trade in live
+        }
+    alert = await alert_for(oms)
+
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=selected, keep_perm_id=11
+    )
+
+    assert broker.sent == list(selected[:arrival_after])
+    assert "The order book changed after an earlier cancellation was sent." in result
+    assert [row["result"] for row in audit(tmp_path)] == ["authorized", "uncertain"]
+    assert oms.kill_switch.tripped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["replacement", "duplicate", "earlier-alias", "later-alias"])
+async def test_later_cancel_requires_unambiguous_selected_identity(tmp_path, conflict):
+    oms, broker = make_oms(tmp_path)
+    first = wire_sell(22, group="extra")
+    live = [wire_sell(11), first, wire_sell(33, kind="LMT", group="extra")]
+    selected = (22, 33, 44) if conflict == "later-alias" else (22, 33)
+    if conflict == "later-alias":
+        live.append(wire_sell(44, kind="LMT", group="extra"))
+
+    def cancel(order):
+        broker.sent.append(order.permId)
+        trade = next(trade for trade in live if trade.order is order)
+        if order is not first.order or conflict == "replacement":
+            live.remove(trade)
+            broker.cancelled.append(replace(from_ib_open_order(trade), status="Cancelled"))
+        else:
+            first.orderStatus.status = "PendingCancel"
+        if order is not first.order:
+            return
+        if conflict == "duplicate":
+            live.append(replace(first))
+        else:
+            alias = wire_sell(44 if conflict == "later-alias" else 22, group="extra")
+            alias.order.clientId = 8
+            alias.order.orderId = 999
+            alias.order.orderRef = "unselected"
+            live.append(alias)
+
+    use_wire_cancellations(broker, live, lambda: live, cancel)
+    alert = await alert_for(oms)
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=selected, keep_perm_id=11
+    )
+
+    assert broker.sent == [22]
+    assert "The order book changed after an earlier cancellation was sent." in result
+    assert [row["result"] for row in audit(tmp_path)] == ["authorized", "uncertain"]
+    assert oms.kill_switch.tripped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_status", ["PendingCancel", "Submitted"])
+@pytest.mark.parametrize("retained_status", ["Submitted", "PreSubmitted"])
+async def test_later_cancel_accepts_a_selected_order_still_visible_and_keeper_status_flip(
+    tmp_path, earlier_status, retained_status
+):
+    oms, broker = make_oms(tmp_path)
+    kept = wire_sell(11, status=retained_status)
+    earlier = wire_sell(22, group="extra")
+    live = [kept, earlier, wire_sell(33, kind="LMT", group="extra")]
+
+    def cancel(order):
+        broker.sent.append(order.permId)
+        if order is earlier.order:
+            earlier.orderStatus.status = earlier_status
+            kept.orderStatus.status = (
+                "PreSubmitted" if retained_status == "Submitted" else "Submitted"
+            )
+            return
+        assert earlier in live
+        assert earlier.orderStatus.status == earlier_status
+        for trade in (earlier, next(trade for trade in live if trade.order is order)):
+            live.remove(trade)
+            broker.cancelled.append(replace(from_ib_open_order(trade), status="Cancelled"))
+
+    use_wire_cancellations(broker, live, lambda: live, cancel)
+    alert = await alert_for(oms)
+
+    result = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22, 33), keep_perm_id=11
+    )
+
+    assert broker.sent == [22, 33]
+    assert "were confirmed" in result
+    assert [row["result"] for row in audit(tmp_path)] == ["authorized", "confirmed"]
+    assert not oms.kill_switch.tripped
 
 
 @pytest.mark.asyncio

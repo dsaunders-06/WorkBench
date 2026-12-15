@@ -21,3 +21,4 @@
 - 15 December 2026 — [Flex XML validation for closed recovery](architecture.md#closed-recovery-and-paper-evidence)
 - 15 December 2026 — [A02 dependency compatibility bounds](architecture.md#a02-dependency-compatibility-bounds)
 - 16 December 2026 — [Retained stop working-state revalidation](architecture.md#duplicate-protective-stops)
+- 16 December 2026 — [Projected order-book recheck between cancellations](architecture.md#duplicate-protective-stops)

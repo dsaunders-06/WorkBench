@@ -111,6 +111,15 @@ exactly one covering sell stop. If the retained order changes terms or leaves
 those working states, QAT refuses before any send or stops the batch after an
 earlier send and marks the result uncertain.
 
+Before each later cancellation in a batch, QAT validates the projected book
+again from the latest open trades. It matches each still-visible selection
+to a unique broker identity before excluding it from the remaining sell
+exposure. That includes an earlier cancellation still showing `PendingCancel`
+or `Submitted`. If QAT cannot verify the latest book,
+or the projected book would leave unsafe sell exposure or affect an unselected
+linked order, QAT stops the batch, journals the result as uncertain and trips
+the kill switch.
+
 ## IBKR ownership for individual protective cancellations
 
 IBKR's individual API cancellation uses the client ID that owns the order. An account-wide order view or the master client ID supplies visibility. An order owned by a different positive API client ID can be handled from that original client ID on the same Gateway username when the ID is available. QAT uses a temporary owning connection and checks the scoped order snapshot, permanent identity, account and contract before sending. It refuses unavailable owners or a batch with no common owning client session. [IBKR individual cancellation](https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order) · [IBKR account-wide and client-scoped reads](https://interactivebrokers.github.io/tws-api/open_orders.html)
