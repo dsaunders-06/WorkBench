@@ -180,6 +180,27 @@ async def test_revalidation_refusals_send_nothing(tmp_path, case, reason):
 
 
 @pytest.mark.asyncio
+async def test_missing_retained_stop_at_authorization_is_journalled(tmp_path, monkeypatch):
+    oms, broker = make_oms(tmp_path)
+    alert = await alert_for(oms)
+
+    async def preflight(*_args):
+        return (broker.orders[1],), None
+
+    monkeypatch.setattr(oms.duplicate_stops, "_preflight", preflight)
+
+    reason = await oms.resolve_duplicate_stop(
+        alert, operator="DS", cancel_perm_ids=(22,), keep_perm_id=11
+    )
+
+    assert reason == "The retained stop could not be verified."
+    assert broker.sent == []
+    assert oms.duplicate_stop_alerts() == [alert]
+    decisions = audit(tmp_path)
+    assert [(row["result"], row["message"]) for row in decisions] == [("refused", reason)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("verify", [True, False])
 async def test_cancel_only_selected_requires_positive_broker_confirmation(tmp_path, verify):
     oms, broker = make_oms(tmp_path)
@@ -342,19 +363,39 @@ async def test_request_c_target_can_change_working_status_only(tmp_path, change,
     oms, broker = make_oms(tmp_path)
     symbol, account, con_id = "BHP.AX", "DU000000", 123
     keeper = replace(
-        stop(11, 20), symbol=symbol, account=account, con_id=con_id,
-        stop_price=54.02, status="PreSubmitted", owner_client_id=100, broker_order_id=28,
-        tif="DAY", oca_type=3, order_ref="keeper",
+        stop(11, 20),
+        symbol=symbol,
+        account=account,
+        con_id=con_id,
+        stop_price=54.02,
+        status="PreSubmitted",
+        owner_client_id=100,
+        broker_order_id=28,
+        tif="DAY",
+        oca_type=3,
+        order_ref="keeper",
     )
     extra = replace(
-        stop(22, 20), symbol=symbol, account=account, con_id=con_id,
-        stop_price=53.45, status="PreSubmitted", owner_client_id=101,
-        tif="DAY", oca_type=1, oca_group="linked-group",
+        stop(22, 20),
+        symbol=symbol,
+        account=account,
+        con_id=con_id,
+        stop_price=53.45,
+        status="PreSubmitted",
+        owner_client_id=101,
+        tif="DAY",
+        oca_type=1,
+        oca_group="linked-group",
         order_ref="extra-stop",
     )
     target = replace(
-        extra, order_id="33", perm_id=33, broker_order_id=539,
-        order_type="LMT", stop_price=None, limit_price=60.29,
+        extra,
+        order_id="33",
+        perm_id=33,
+        broker_order_id=539,
+        order_type="LMT",
+        stop_price=None,
+        limit_price=60.29,
         order_ref="extra-target",
     )
     broker.holdings = [Position(symbol, 20, 56.87, account=account, con_id=con_id)]
@@ -363,7 +404,9 @@ async def test_request_c_target_can_change_working_status_only(tmp_path, change,
     broker.orders[-1] = replace(target, **change)
 
     result = await oms.resolve_duplicate_stop(
-        alert, operator="DS", cancel_perm_ids=(extra.perm_id, target.perm_id),
+        alert,
+        operator="DS",
+        cancel_perm_ids=(extra.perm_id, target.perm_id),
         keep_perm_id=keeper.perm_id,
     )
 

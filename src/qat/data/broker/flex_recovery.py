@@ -8,8 +8,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlencode
-from xml.etree import ElementTree
+from xml import etree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from defusedxml import DefusedXmlException, ElementTree
 
 from qat.domain.oms.closed_recovery import SYDNEY, ClosingExecution, FlexExecutionHistory
 from qat.domain.oms.exit_recovery import ExitRecovery
@@ -65,7 +67,7 @@ async def test_flex_query(config: FlexConfiguration, account: str) -> None:
     _account_statement(report, account)
 
 
-def _document(endpoint: str, token: str, params: dict[str, str]) -> ElementTree.Element:
+def _document(endpoint: str, token: str, params: dict[str, str]) -> etree.ElementTree.Element:
     # Use a fixed TLS origin and no redirects or HTTP debug logging. The token is
     # required in IBKR's query string and must never appear in a surfaced error.
     connection = HTTPSConnection(_HOST, timeout=8)
@@ -78,8 +80,8 @@ def _document(endpoint: str, token: str, params: dict[str, str]) -> ElementTree.
         body = response.read(_MAX_BYTES + 1)
         if len(body) > _MAX_BYTES:
             raise ValueError("IBKR Flex report exceeded the recovery size limit.")
-        return ElementTree.fromstring(body)
-    except (OSError, HTTPException, ElementTree.ParseError):
+        return ElementTree.fromstring(body, forbid_dtd=True)
+    except (OSError, HTTPException, ElementTree.ParseError, DefusedXmlException):
         raise ValueError("The IBKR Flex report could not be retrieved or parsed.") from None
     finally:
         connection.close()
@@ -107,7 +109,7 @@ def _request(plan: ExitRecovery, now: datetime) -> FlexExecutionHistory:
     return _executions(report, plan, timezone, day_from.isoformat(), day_to.isoformat())
 
 
-def _report(config: FlexConfiguration, **dates: str) -> ElementTree.Element:
+def _report(config: FlexConfiguration, **dates: str) -> etree.ElementTree.Element:
     from time import sleep
 
     start = _document("SendRequest", config.token, {"q": config.query_id, **dates})
@@ -126,7 +128,9 @@ def _report(config: FlexConfiguration, **dates: str) -> ElementTree.Element:
     raise ValueError("The requested Flex activity report was unavailable.")
 
 
-def _account_statement(report: ElementTree.Element, account: str) -> ElementTree.Element:
+def _account_statement(
+    report: etree.ElementTree.Element, account: str
+) -> etree.ElementTree.Element:
     statements = [
         node for node in report.findall(".//FlexStatement") if node.get("accountId") == account
     ]
@@ -138,7 +142,7 @@ def _account_statement(report: ElementTree.Element, account: str) -> ElementTree
 
 
 def _executions(
-    report: ElementTree.Element,
+    report: etree.ElementTree.Element,
     plan: ExitRecovery,
     timezone: ZoneInfo,
     start: str,

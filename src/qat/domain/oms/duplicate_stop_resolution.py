@@ -716,11 +716,12 @@ class DuplicateStopResolution:
                 if recheck:
                     if self.pending.get(alert.symbol) != (ids, keep_id):
                         raise SelectedStopRefused("There is no matching cancellation to recheck.")
-                    expected = self.pending_kept.get(alert.symbol)
-                    if expected is None:
+                    previous = self.pending_kept.get(alert.symbol)
+                    if previous is None:
                         raise SelectedStopRefused(
                             "The previous retained stop cannot be identified."
                         )
+                    expected = previous
                     route = nullcontext(self.broker)
                 else:
                     if alert.symbol in self.pending:
@@ -751,12 +752,15 @@ class DuplicateStopResolution:
                             acted, expected = await self._preflight(
                                 broker, alert, ids, keep_id, read_session, session, before
                             )
+                            if expected is None:
+                                raise SelectedStopRefused(
+                                    "The retained stop could not be verified."
+                                )
                             before["session"] = session
                             event["keep_expected"] = asdict(expected)
                             self._append({**event, "result": "authorized"})
                             started = True
                             await cancel(acted, expected, session)
-                    assert expected is not None
                     started = True
                     after["session"] = session
                     async with asyncio.timeout(self.timeout):

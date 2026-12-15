@@ -173,7 +173,8 @@ async def capture(
                         "remaining": trade.orderStatus.remaining,
                         "filled": trade.orderStatus.filled,
                     }
-                    if account_wide else {}
+                    if account_wide
+                    else {}
                 ),
             }
             for trade in orders

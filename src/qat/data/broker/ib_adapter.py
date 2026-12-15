@@ -2141,8 +2141,9 @@ class IBAdapter:
                 scoped = await self._call(own(), "owner client open orders")
             own_orders = [self._order_row(trade) for trade in scoped]
             if any(
-                len(matches := [row for row in own_orders if row.perm_id == order.perm_id]) != 1
-                or not same_working_order(matches[0], order)
+                len(owned_matches := [row for row in own_orders if row.perm_id == order.perm_id])
+                != 1
+                or not same_working_order(owned_matches[0], order)
                 for order in selected
             ):
                 raise SelectedStopRefused(
@@ -2181,7 +2182,8 @@ class IBAdapter:
             is_selected = expected.perm_id in selected_ids
             if len(matches) != 1 or (
                 not same_working_order(matches[0][0], expected)
-                if is_selected else matches[0][0] != expected
+                if is_selected
+                else matches[0][0] != expected
             ):
                 raise SelectedStopRefused(
                     "A selected order or the retained stop changed before cancellation."
@@ -2211,10 +2213,10 @@ class IBAdapter:
             self._require_open_order_sync(session=session)
             if index:
                 latest = [self._order_row(trade) for trade in read_trades()]
-                matches = [order for order in latest if order.perm_id == expected.perm_id]
+                latest_matches = [order for order in latest if order.perm_id == expected.perm_id]
                 if (
-                    len(matches) != 1
-                    or not same_working_order(matches[0], expected)
+                    len(latest_matches) != 1
+                    or not same_working_order(latest_matches[0], expected)
                     or [order for order in latest if order.perm_id == retained.perm_id]
                     != [retained]
                 ):

@@ -744,8 +744,15 @@ async def test_close_only_uses_one_owned_cancel_and_one_sale(tmp_path, monkeypat
     fixture = script.PaperOrders(journal.__setitem__, tmp_path)
     fixture.contract.conId = 4036812
     keeper = StopOrder(
-        "SELL", 20, 54.02, account="DUQ200898", clientId=100, orderId=28,
-        permId=1692346938, orderRef="recorded-keeper", tif="DAY",
+        "SELL",
+        20,
+        54.02,
+        account="DUQ200898",
+        clientId=100,
+        orderId=28,
+        permId=1692346938,
+        orderRef="recorded-keeper",
+        tif="DAY",
         ocaType=3,
     )
     working = Trade(
@@ -797,7 +804,8 @@ async def test_close_only_uses_one_owned_cancel_and_one_sale(tmp_path, monkeypat
         actions.append("sell")
         order.permId = 202
         status = (
-            OrderStatus(status="Cancelled") if fault == "sale unconfirmed"
+            OrderStatus(status="Cancelled")
+            if fault == "sale unconfirmed"
             else OrderStatus(status="Filled", filled=20, remaining=0)
         )
         return Trade(contract, order, status)
@@ -832,7 +840,8 @@ async def test_close_only_uses_one_owned_cancel_and_one_sale(tmp_path, monkeypat
     monkeypatch.setattr(script, "datetime", Clock)
     monkeypatch.setattr(script, "_CLOSE_KEEPER_REF", sha256(b"recorded-keeper").hexdigest())
     monkeypatch.setattr(
-        script, "session_for",
+        script,
+        "session_for",
         lambda *_args: SimpleNamespace(trading_state="continuous", seconds_to_close=2000),
     )
 

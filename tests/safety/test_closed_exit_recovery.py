@@ -385,6 +385,37 @@ async def test_zero_perm_receipt_requires_exact_flex_match_at_each_review(tmp_pa
     assert not (tmp_path / "exit_recovery_reviews.jsonl").exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dtd_response", [0, 1])
+async def test_flex_query_refuses_doctype_in_either_response(monkeypatch, dtd_response):
+    from unittest.mock import Mock
+
+    from qat.data.broker import flex_recovery as flex
+
+    roots = ["FlexStatementResponse", "FlexQueryResponse"]
+    payloads = [
+        b"<FlexStatementResponse><Status>Success</Status>"
+        b"<ReferenceCode>123</ReferenceCode></FlexStatementResponse>",
+        b'<FlexQueryResponse><FlexStatement accountId="DU000000">'
+        b"<Trades/></FlexStatement></FlexQueryResponse>",
+    ]
+    root = roots[dtd_response]
+    payloads[dtd_response] = (
+        f"<!DOCTYPE {root} [<!ELEMENT {root} ANY>]>".encode() + payloads[dtd_response]
+    )
+    responses = [Mock(status=200, **{"read.return_value": payload}) for payload in payloads]
+    connection = Mock()
+    connection.getresponse.side_effect = responses
+    monkeypatch.setattr(flex, "HTTPSConnection", Mock(return_value=connection))
+
+    config = flex.FlexConfiguration("fixture-token", "42", "Australia/Sydney")
+    with pytest.raises(ValueError, match="IBKR Flex report could not be retrieved or parsed"):
+        await flex.test_flex_query(config, "DU000000")
+
+    assert connection.request.call_count == dtd_response + 1
+    assert connection.close.call_count == dtd_response + 1
+
+
 def test_flex_activity_requests_only_prior_reporting_dates(monkeypatch):
     from xml.etree import ElementTree
 

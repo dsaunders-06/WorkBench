@@ -164,7 +164,8 @@ class PaperOrders:
             raise ValueError("An earlier fixture book request is still pending.")
         evidence = await (
             capture(self.client, self.contract.conId, account_wide=True)
-            if account_wide else capture(self.client, self.contract.conId)
+            if account_wide
+            else capture(self.client, self.contract.conId)
         )
         self.require_account(self.client)
         self.write(label, evidence)
@@ -767,8 +768,11 @@ class PaperOrders:
                     raise ValueError("The keeper is not confirmed cancelled with zero fills.")
                 self.write(
                     "close-keeper-terminal",
-                    {"perm_id": _CLOSE_KEEPER_ID, "status": terminals[0].orderStatus.status,
-                     "filled": terminals[0].order.filledQuantity},
+                    {
+                        "perm_id": _CLOSE_KEEPER_ID,
+                        "status": terminals[0].orderStatus.status,
+                        "filled": terminals[0].order.filledQuantity,
+                    },
                 )
                 return
             if attempt < 3:
@@ -841,8 +845,10 @@ class PaperOrders:
         if (
             flat["orders"]
             or any(
-                not fill["execution_id"] or fill["side"] not in {"SLD", "SELL"}
-                or not math.isfinite(fill["quantity"]) or fill["quantity"] <= 0
+                not fill["execution_id"]
+                or fill["side"] not in {"SLD", "SELL"}
+                or not math.isfinite(fill["quantity"])
+                or fill["quantity"] <= 0
                 for fill in fills
             )
             or len({fill["execution_id"] for fill in fills}) != len(fills)
