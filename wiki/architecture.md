@@ -157,9 +157,13 @@ the last verified holding on failure. [Paper evidence runbook](../docs/reviews/a
 
 ## A02 dependency compatibility bounds
 
-- `ib_async>=2.0,<3` keeps the translator on the 2.x order API. Version 3.1.0
-  exposes `LimitOrder` through `ib_async` and `ib_async.ordertypes`, so the
-  translator's import from `ib_async.order` fails. [Upstream changelog](https://ib-api-reloaded.github.io/ib_async/changelog.html)
+- `ib_async==2.1.0` matches the SDK used for the A02 paper evidence. Version
+  2.2.0 removed `Wrapper._futures`, `_results`, `tickers`, and `startReq`.
+  The A02 paper script and tests use those private interfaces. QAT's open-orders
+  gate and resting-orders logic were reasoned from 2.1.0 behavior. The earlier
+  2.x range admitted 2.2.0 and caused eight test failures (CE-077). Version 3.1.0
+  also moved `LimitOrder` out of `ib_async.order`, where QAT's translator imports
+  it. [Upstream changelog](https://ib-api-reloaded.github.io/ib_async/changelog.html)
 - `pandas-stubs>=2.2,<3.1.2.261202` excludes the first failing published stub
   release. With 3.1.2.261202, mypy infers `Any` for `pd.Timestamp(ts)` in
   `bars.py` and reports `no-any-return` in `as_utc`. Stubs 3.1.0.261029
@@ -167,5 +171,4 @@ the last verified holding on failure. [Paper evidence runbook](../docs/reviews/a
   mypy versions. Changing mypy to 2.3.0 or pandas to 3.0.5 alone leaves
   the error.
 
-Both bounds have the same review condition. Review after A02 release, together
-with a weekly newer-versions CI check and an ib_async 3 evaluation.
+Review after A02 release: weekly newer-versions CI check, ib_async 2.2/3 evaluation, and reducing reliance on ib_async private internals.
