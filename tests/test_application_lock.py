@@ -111,7 +111,7 @@ def test_app_refuses_before_any_operational_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(app.qasync, "QEventLoop", lambda qt: object())
     monkeypatch.setattr(app.asyncio, "set_event_loop", lambda loop: None)
     monkeypatch.setattr(app, "ApplicationLock", lambda: ApplicationLock(path))
-    monkeypatch.setattr(app, "ensure_app_dir", lambda: pytest.fail("setup before ownership"))
+    monkeypatch.setattr("qat.paths.ensure_app_dir", lambda: pytest.fail("setup before ownership"))
     with ApplicationLock(path), pytest.raises(SystemExit, match="already running"):
         app.main()
 
@@ -167,13 +167,16 @@ def test_app_holds_lock_through_migration_engines_loop_and_marker(
     monkeypatch.setattr(app.qasync, "QEventLoop", lambda qt: Loop())
     monkeypatch.setattr(app.asyncio, "set_event_loop", lambda loop: None)
     monkeypatch.setattr(app, "ApplicationLock", lambda: ApplicationLock(path))
-    monkeypatch.setattr(app, "ensure_app_dir", lambda: checkpoint("directory"))
-    monkeypatch.setattr(app, "migrate_legacy_layout", migrate)
-    monkeypatch.setattr(app, "configure_logging", lambda *args: None)
-    monkeypatch.setattr(app, "RunMarker", Marker)
-    monkeypatch.setattr(app, "Runtime", SimpleNamespace(build_demo=build))
-    monkeypatch.setattr(app, "MainWindow", lambda runtime: SimpleNamespace(show=lambda: None))
-    monkeypatch.setattr(app, "QTimer", SimpleNamespace(singleShot=lambda *args: None))
+    monkeypatch.setattr("qat.paths.ensure_app_dir", lambda: checkpoint("directory"))
+    monkeypatch.setattr("qat.migration.migrate_legacy_layout", migrate)
+    monkeypatch.setattr("qat.logging.configure_logging", lambda *args: None)
+    monkeypatch.setattr("qat.run_marker.RunMarker", Marker)
+    monkeypatch.setattr("qat.presentation.runtime.Runtime", SimpleNamespace(build_demo=build))
+    monkeypatch.setattr(
+        "qat.presentation.main_window.MainWindow",
+        lambda runtime: SimpleNamespace(show=lambda: None),
+    )
+    monkeypatch.setattr("PySide6.QtCore.QTimer", SimpleNamespace(singleShot=lambda *args: None))
     if fail_in_loop:
         with pytest.raises(ValueError, match="loop failed"):
             app.main()
