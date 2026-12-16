@@ -25,3 +25,4 @@
 - 16 December 2026 — [A02 Activity Flex Portal setup and settings-only proposal](../docs/reviews/a02-flex-portal-setup.md)
 - 16 December 2026 — [A02 settings-only start and Windows shortcut](architecture.md#a02-settings-only-start)
 - 16 December 2026 — [Set the IBKR paper account in QAT Settings](architecture.md#a02-settings-only-start)
+- 17 December 2026 — [A02 Gateway execution retention and Activity Flex coverage gap](../docs/reviews/a02-residual-a-gateway-reset.md)
