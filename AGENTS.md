@@ -3,6 +3,8 @@
 ## Memory & Documentation (LLM Wiki)
 - Always read `wiki/index.md` before planning or writing any code.
 - Whenever you add or modify trading strategies, data pipelines, or risk rules, update the relevant markdown pages in `wiki/` and log the entry in `wiki/index.md`.
+- Whenever you choose a quantitative formula, statistical test, or trading algorithm, explain how it works and why it was chosen in plain English inside the relevant `wiki/` page.
+
 
 ## Coding & Quantitative Standards (For Builder)
 - Use `pytest` for all mathematical, indicator, and execution logic. Write failing tests BEFORE writing implementation code (TDD).
