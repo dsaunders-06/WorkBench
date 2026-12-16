@@ -188,3 +188,8 @@ the last verified holding on failure. [Paper evidence runbook](../docs/reviews/a
   the error.
 
 Review after A02 release: weekly newer-versions CI check, ib_async 2.2/3 evaluation, and reducing reliance on ib_async private internals.
+
+
+### A02 settings-only start
+
+The **QAT Settings** desktop shortcut uses the application lock and a restricted window. The flag is handled before importing the trading runtime, main window or broker. Saves require a confirmation and affect one store at a time. The token, Activity query ID and reporting timezone go into the OS keyring. Recommend goes into the normal settings file, and the dialog reloads the effective setting with process-environment precedence. Only a click on the Flex test can request a report, through the fixed IBKR reporting service. [Operator checklist](../docs/reviews/a02-flex-portal-setup.md#qat-settings-only-start)

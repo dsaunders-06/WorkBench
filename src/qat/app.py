@@ -1,6 +1,6 @@
 """Application entrypoint.
 
-Wires config -> logging -> Runtime (EventBus/Orchestrator/full engine graph)
+Normal startup wires config -> logging -> Runtime (EventBus/Orchestrator/full engine graph)
 -> Qt window, running the asyncio loop under Qt via qasync so the UI never
 blocks on I/O (spec §K).
 """
@@ -12,36 +12,51 @@ import logging
 import sys
 
 import qasync
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from qat.application_lock import ApplicationLock, ApplicationLockUnavailable
-from qat.config import Settings
-from qat.logging import configure_logging
-from qat.migration import migrate_legacy_layout
-from qat.paths import ensure_app_dir
-from qat.presentation.first_run import prompt_for_detail_level_if_never_chosen
-from qat.presentation.main_window import MainWindow
-from qat.presentation.runtime import Runtime
-from qat.run_marker import RunMarker, describe_previous_run
-from qat.version import build_info
 
 logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
+    settings_only = "--settings-only" in sys.argv[1:]
+    qt_args = sys.argv
+    if settings_only:
+        qt_args = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--settings-only")]
+    app = QApplication(qt_args)
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
 
     try:
         with ApplicationLock():
+            if settings_only:
+                from qat.presentation.settings_only import run_settings_only
+
+                run_settings_only(app, loop)
+                return
             _run_application(app, loop)
     except ApplicationLockUnavailable:
-        raise SystemExit("Quant Advisory Terminal is already running") from None
+        message = "Quant Advisory Terminal is already running"
+        if settings_only:
+            QMessageBox.critical(None, "QAT Settings", message)
+            raise SystemExit(1) from None
+        raise SystemExit(message) from None
 
 
 def _run_application(app: QApplication, loop: qasync.QEventLoop) -> None:
+    from PySide6.QtCore import QTimer
+
+    from qat.config import Settings
+    from qat.logging import configure_logging
+    from qat.migration import migrate_legacy_layout
+    from qat.paths import ensure_app_dir
+    from qat.presentation.first_run import prompt_for_detail_level_if_never_chosen
+    from qat.presentation.main_window import MainWindow
+    from qat.presentation.runtime import Runtime
+    from qat.run_marker import RunMarker, describe_previous_run
+    from qat.version import build_info
+
     # Settings first, then logging, then the runtime. build_demo resolves the
     # broker, the market data source and the fundamentals source, and warns
     # loudly when any of them degrades - logging afterwards discarded exactly

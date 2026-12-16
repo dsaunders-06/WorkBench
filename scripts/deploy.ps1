@@ -13,6 +13,24 @@
 # it can never claim a build that is not there.
 param([switch]$Apply)
 
+function Set-QatShortcuts($shell, [string]$desktop, [string]$install) {
+    $target = Join-Path $install "QuantAdvisoryTerminal.exe"
+    $normalPath = Join-Path $desktop "Quant Advisory Terminal.lnk"
+    if (-not (Test-Path -LiteralPath $normalPath)) {
+        $normal = $shell.CreateShortcut($normalPath)
+        $normal.TargetPath = $target
+        $normal.WorkingDirectory = $install
+        $normal.Arguments = ""
+        $normal.Save()
+    }
+    $settingsPath = Join-Path $desktop "QAT Settings.lnk"
+    $settings = $shell.CreateShortcut($settingsPath)
+    $settings.TargetPath = $target
+    $settings.WorkingDirectory = $install
+    $settings.Arguments = "--settings-only"
+    $settings.Save()
+}
+
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $src  = Join-Path $repo "dist\QuantAdvisoryTerminal"
@@ -130,6 +148,7 @@ Write-Output "  1. rename $dst -> C:\$bak"
 Write-Output "  2. copy   $src -> $dst"
 Write-Output "  3. verify installed sha256 and signature"
 Write-Output "  4. record DEPLOYED = $commit  (was $outgoing)"
+Write-Output "  5. add QAT Settings to the current user desktop next to Quant Advisory Terminal"
 
 if (-not $Apply) {
     Write-Output ""
@@ -165,5 +184,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Output ""
+$desktop = [Environment]::GetFolderPath("DesktopDirectory")
+Set-QatShortcuts (New-Object -ComObject WScript.Shell) $desktop $dst
+Write-Output "QAT Settings shortcut saved on $desktop"
+
 Write-Output "INSTALLED AND RECORDED. Rollback: C:\$bak"
 Write-Output "Launch, then read the build stamp off its own log - the copy is not the check."

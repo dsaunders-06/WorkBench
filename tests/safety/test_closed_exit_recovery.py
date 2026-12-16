@@ -390,7 +390,7 @@ async def test_zero_perm_receipt_requires_exact_flex_match_at_each_review(tmp_pa
 async def test_flex_query_refuses_doctype_in_either_response(monkeypatch, dtd_response):
     from unittest.mock import Mock
 
-    from qat.data.broker import flex_recovery as flex
+    from qat.data import flex_reporting as flex
 
     roots = ["FlexStatementResponse", "FlexQueryResponse"]
     payloads = [
@@ -419,6 +419,7 @@ async def test_flex_query_refuses_doctype_in_either_response(monkeypatch, dtd_re
 def test_flex_activity_requests_only_prior_reporting_dates(monkeypatch):
     from xml.etree import ElementTree
 
+    from qat.data import flex_reporting
     from qat.data.broker import flex_recovery
 
     record = ExitRecovery(
@@ -429,7 +430,7 @@ def test_flex_activity_requests_only_prior_reporting_dates(monkeypatch):
         capture_con_id=CON_ID,
         captured_at=(NOW - timedelta(days=3)).isoformat(),
     )
-    config = flex_recovery.FlexConfiguration("token", "42", "Australia/Sydney")
+    config = flex_reporting.FlexConfiguration("token", "42", "Australia/Sydney")
     monkeypatch.setattr(flex_recovery, "load_flex_configuration", lambda: config)
 
     def report(_config, **dates):
@@ -439,7 +440,7 @@ def test_flex_activity_requests_only_prior_reporting_dates(monkeypatch):
             'fromDate="20261210" toDate="20261212"><Trades/></FlexStatement></FlexQueryResponse>'
         )
 
-    monkeypatch.setattr(flex_recovery, "_report", report)
+    monkeypatch.setattr(flex_recovery, "fetch_activity_report", report)
     history = flex_recovery._request(record, NOW)
     assert history.covered_until == datetime(2026, 12, 12, 13, tzinfo=UTC)
     assert history.executions == ()
