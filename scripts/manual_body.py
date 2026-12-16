@@ -2692,8 +2692,8 @@ def _config_reference(doc: Any) -> None:
             (
                 "QAT_IBKR_ACCOUNT_ID",
                 "(empty)",
-                "The exact DU paper account whose ASX holdings QAT may manage. ASX order "
-                "connections are refused until this is configured.",
+                "Set the exact DU paper account in QAT Settings using Save IBKR account. "
+                "ASX order connections are refused until this is configured.",
             ),
             (
                 "QAT_PROTECTION_ACTIONS_AUTHORITY_PATH",

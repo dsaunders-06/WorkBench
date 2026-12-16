@@ -16,7 +16,7 @@ import socket
 import sys
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QLineEdit, QMessageBox, QPushButton
 
 from qat.application_lock import ApplicationLock, ApplicationLockUnavailable
 from qat.config import Settings
@@ -67,6 +67,7 @@ failures = []
 messages = []
 QMessageBox.critical = lambda _parent, _title, message: messages.append(message)
 QMessageBox.question = lambda *_: QMessageBox.StandardButton.Yes
+QMessageBox.exec = lambda *_: QMessageBox.StandardButton.Yes.value
 original_app = QApplication
 
 
@@ -109,8 +110,13 @@ def exercise_report(window):
             pass
 
     flex_reporting.HTTPSConnection = ReportingWire
+    flex_panel = next(
+        box for box in window.findChildren(QGroupBox)
+        if box.title() == "IBKR Flex recovery evidence"
+    )
     for field, value in zip(
-        window.findChildren(QLineEdit), ("fixture-token", "1234", "Australia/Sydney"), strict=True
+        flex_panel.findChildren(QLineEdit),
+        ("fixture-token", "1234", "Australia/Sydney"), strict=True
     ):
         field.setText(value)
     button = next(
@@ -179,6 +185,16 @@ def exercise_window():
             pass
         if scenario in {"report", "close-report"}:
             exercise_report(window)
+        if scenario == "save-account":
+            field = window.findChild(QLineEdit, "ibkr_account")
+            assert field is not None and field.text() == "DU123"
+            field.setText("DUQ200898")
+            button = next(
+                item for item in window.findChildren(QPushButton)
+                if item.text() == "Save IBKR account"
+            )
+            button.click()
+            assert Settings().ibkr_account_id == "DUQ200898"
         if scenario in {"save", "write-error"}:
             button = next(
                 item for item in window.findChildren(QPushButton)
@@ -199,7 +215,7 @@ def exercise_window():
 class OfflineApplication(original_app):
     def __init__(self, args):
         super().__init__(args)
-        if scenario in {"save", "close", "write-error", "report", "close-report"}:
+        if scenario in {"save", "close", "write-error", "report", "close-report", "save-account"}:
             QTimer.singleShot(40, exercise_window)
             QTimer.singleShot(3000, self.quit)
 
@@ -265,7 +281,8 @@ def _configure(home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.mark.parametrize(
-    "scenario", ["close", "save", "locked", "invalid", "write-error", "report", "close-report"]
+    "scenario",
+    ["close", "save", "locked", "invalid", "write-error", "report", "close-report", "save-account"],
 )
 def test_settings_only_entry_never_imports_or_starts_trading(tmp_path, monkeypatch, scenario):
     path = _configure(tmp_path, monkeypatch)

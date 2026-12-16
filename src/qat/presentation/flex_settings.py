@@ -71,6 +71,11 @@ class FlexSettingsPanel(QGroupBox):
         form.addRow(self.save_button, self.test_button)
         form.addRow(self.status)
 
+    def set_account(self, account: str) -> None:
+        if account != self._account:
+            self._account = account
+            self.status.clear()
+
     def _configuration(self) -> FlexConfiguration:
         token = self.token.text().strip()
         if not token:
@@ -117,22 +122,26 @@ class FlexSettingsPanel(QGroupBox):
     def _start_test(self) -> None:
         self.test_button.setEnabled(False)
         self._test_stop.clear()
-        self._test_task = asyncio.ensure_future(self._test_query())
-
-    async def _test_query(self) -> None:
         self.status.setText("Reading the configured account’s Flex report…")
+        self._test_task = asyncio.ensure_future(self._test_query(self._account))
+
+    async def _test_query(self, account: str) -> None:
         try:
-            await test_flex_query(self._configuration(), self._account, stop=self._test_stop)
+            if account != self._account:
+                return
+            await test_flex_query(self._configuration(), account, stop=self._test_stop)
         except FlexReportCancelled:
-            self.status.setText("Flex report test cancelled.")
+            message = "Flex report test cancelled."
         except ValueError as exc:
-            self.status.setText(str(exc))
+            message = str(exc)
         except Exception:
-            self.status.setText("The Flex report could not be verified.")
+            message = "The Flex report could not be verified."
         else:
-            self.status.setText("Flex report verified for the configured account.")
+            message = "Flex report verified for the configured account."
         finally:
             self.test_button.setEnabled(True)
+        if account == self._account:
+            self.status.setText(message)
 
     def cancel_test(self) -> asyncio.Task[None] | None:
         if self._test_task is None or self._test_task.done():

@@ -8,7 +8,16 @@ from pathlib import Path
 
 from pydantic import ValidationError
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFormLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+)
 from qasync import QEventLoop
 
 from qat import env_file
@@ -18,6 +27,11 @@ from qat.paths import env_path
 from qat.presentation.flex_settings import FlexSettingsPanel
 
 _MODE_KEY = "QAT_EXECUTION_MODE"
+_ACCOUNT_KEY = "QAT_IBKR_ACCOUNT_ID"
+
+
+def _legacy_settings_pending(path: Path) -> bool:
+    return not path.exists() and (Path.cwd() / LEGACY_ENV_NAME).is_file()
 
 
 class SettingsOnlyWindow(QDialog):
@@ -26,10 +40,25 @@ class SettingsOnlyWindow(QDialog):
         self._closing = False
         self.setWindowTitle("QAT Settings")
         layout = QVBoxLayout(self)
-        account = QLabel(f"Configured IBKR account: {settings.ibkr_account_id or 'None'}")
-        account.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(account)
-        self.flex_panel = FlexSettingsPanel(settings.ibkr_account_id, settings_only=True)
+        self._effective_account = settings.ibkr_account_id
+        self.account_input = QLineEdit(self._effective_account)
+        self.account_input.setObjectName("ibkr_account")
+        account_form = QFormLayout()
+        account_form.addRow("IBKR account", self.account_input)
+        layout.addLayout(account_form)
+
+        save_account = QPushButton("Save IBKR account")
+        save_account.setAutoDefault(False)
+        save_account.clicked.connect(self._save_account)
+        layout.addWidget(save_account)
+
+        self.account_status = QLabel(
+            f"Configured IBKR account: {self._effective_account or 'None'}."
+        )
+        self.account_status.setWordWrap(True)
+        self.account_status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.account_status)
+        self.flex_panel = FlexSettingsPanel(self._effective_account, settings_only=True)
         layout.addWidget(self.flex_panel)
 
         self.mode_status = QLabel(f"Effective execution mode: {settings.execution_mode}")
@@ -46,9 +75,75 @@ class SettingsOnlyWindow(QDialog):
         close.clicked.connect(self.close)
         layout.addWidget(close)
 
+    def _save_account(self) -> None:
+        account = self.account_input.text().strip(" ")
+        if not account:
+            self.account_status.setText("Enter an IBKR account.")
+            return
+        # Check ASCII before uppercasing so Unicode characters cannot turn into valid IDs.
+        if not account.isascii() or not account.isalnum():
+            self.account_status.setText("An IBKR account may contain only A–Z and 0–9.")
+            return
+        if not 5 <= len(account) <= 12:
+            self.account_status.setText("An IBKR account must be 5 to 12 characters long.")
+            return
+        value = account.upper()
+        # Match ib_probe.check_paper_account without importing the broker package.
+        if not value.startswith("DU"):
+            self.account_status.setText("Only DU paper accounts can be set here.")
+            return
+
+        path = env_path()
+        if _legacy_settings_pending(path):
+            self.account_status.setText(
+                "A legacy settings file is still pending migration. The account was not saved."
+            )
+            return
+        old = self._effective_account or "none"
+        question = QMessageBox(
+            QMessageBox.Icon.Question,
+            "Save IBKR account",
+            f"Write {_ACCOUNT_KEY} to the QAT settings file at\n{path}\n\n"
+            f"Old value: {old}\nNew value: {value}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            self,
+        )
+        question.setTextFormat(Qt.TextFormat.PlainText)
+        question.setDefaultButton(QMessageBox.StandardButton.No)
+        choice = question.exec()
+        question.deleteLater()
+        if choice != QMessageBox.StandardButton.Yes.value:
+            return
+
+        try:
+            env_file.update_env_file({_ACCOUNT_KEY: value}, path)
+        except OSError:
+            self.account_status.setText("The QAT settings file could not be saved.")
+            return
+
+        try:
+            effective = Settings().ibkr_account_id
+        except (OSError, ValidationError):
+            self.account_status.setText(
+                "The account was written to the settings file. "
+                "QAT could not verify the effective account."
+            )
+            return
+
+        self._effective_account = effective
+        self.account_input.setText(value)
+        self.flex_panel.set_account(effective)
+        result = f"Configured IBKR account: {effective or 'None'}."
+        if effective != value:
+            if any(key.upper() == _ACCOUNT_KEY for key in os.environ):
+                result += " A process environment override takes precedence over the saved setting."
+            else:
+                result += " QAT did not load the saved account from the settings file."
+        self.account_status.setText(result)
+
     def _save_recommend(self) -> None:
         path = env_path()
-        if not path.exists() and (Path.cwd() / LEGACY_ENV_NAME).is_file():
+        if _legacy_settings_pending(path):
             self.mode_status.setText(
                 "A legacy settings file is still pending migration. Recommend was not saved."
             )
