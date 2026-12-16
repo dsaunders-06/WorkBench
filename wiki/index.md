@@ -22,3 +22,4 @@
 - 15 December 2026 — [A02 dependency compatibility bounds](architecture.md#a02-dependency-compatibility-bounds)
 - 16 December 2026 — [Retained stop working-state revalidation](architecture.md#duplicate-protective-stops)
 - 16 December 2026 — [Projected order-book recheck between cancellations](architecture.md#duplicate-protective-stops)
+- 16 December 2026 — [A02 Activity Flex Portal setup and settings-only proposal](../docs/reviews/a02-flex-portal-setup.md)
