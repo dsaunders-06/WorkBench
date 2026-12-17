@@ -32,3 +32,4 @@
 - 17 December 2026 — [Acceptance matrix recheck at aca77df](../docs/reviews/acceptance-matrix-recheck-aca77df.md)
 - 17 December 2026 — [Phase 4 cancel-path review](../docs/reviews/phase4-cancel-paths-c0dcbc9.md)
 - 17 December 2026 — [Phase 4 booking-compensator review](../docs/reviews/phase4-booking-compensators-c8b1dce.md)
+- 17 December 2026 — [Phase 4 resting-order scan replay](../docs/reviews/phase4-scan-replay-37be98f.md)
