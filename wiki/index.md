@@ -33,3 +33,4 @@
 - 17 December 2026 — [Phase 4 cancel-path review](../docs/reviews/phase4-cancel-paths-c0dcbc9.md)
 - 17 December 2026 — [Phase 4 booking-compensator review](../docs/reviews/phase4-booking-compensators-c8b1dce.md)
 - 17 December 2026 — [Phase 4 resting-order scan replay](../docs/reviews/phase4-scan-replay-37be98f.md)
+- 18 December 2026 — [Phase 4 tests: halt codes and halt-policy pins](../docs/reviews/phase4-tests-1a39f6a.md)

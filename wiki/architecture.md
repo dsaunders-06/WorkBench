@@ -104,6 +104,8 @@ In the Risk Console, the operator sees each stop's broker permanent ID, quantity
 
 Before transmission QAT checks the selected stop against a fresh account-wide order book and a completed position request in the same session. It refuses a stale or partly filled choice, a missing or inadequately sized survivor, and any linked cancellation it cannot isolate. The single-stop action can be used while halted. It leaves the halt and quarantine in place. QAT checks broker cancellation evidence and confirms exactly one matching covering stop. If it cannot, it retains the alert, trips the switch and offers a read-only recheck. The append-only local journal records the shown orders, decision and evidence for each operator action, and restores pending alerts on restart.
 
+By DS's decision of 18 December 2026, manual-order binding and approved GTC renewal may also proceed while halted under their own explicit approvals. Neither action clears the halt. These policies are pinned by `tests/safety/test_phase4_halt_policy_pins.py`.
+
 A retained stop may move between `Submitted` and `PreSubmitted` at send time
 or between cancellations. Each check requires one live record for that
 permanent ID and identical order terms. The projected book must still contain
