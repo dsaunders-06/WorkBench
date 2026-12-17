@@ -30,3 +30,4 @@
 - 17 December 2026 — [A09/A34/A35 swing naming and Recommend mode verification](../docs/reviews/a09-a34-a35-swing-naming.md)
 - 17 December 2026 — [Legacy swing retirement and generic time-stop backstop](architecture.md#legacy-swing-retirement-and-generic-time-stop-backstop)
 - 17 December 2026 — [Acceptance matrix recheck at aca77df](../docs/reviews/acceptance-matrix-recheck-aca77df.md)
+- 17 December 2026 — [Phase 4 cancel-path review](../docs/reviews/phase4-cancel-paths-c0dcbc9.md)
