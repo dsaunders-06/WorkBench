@@ -669,6 +669,8 @@ class DashboardScreen(QWidget):
                     item.setToolTip(
                         f"Broker mark {text}; observed at {observed}; not a current quote"
                     )
+                elif col == 5 and view.strategy_label:
+                    item.setToolTip(f"{text}\nStrategy: {view.strategy_label}")
                 else:
                     item.setToolTip(text)
                 if col in _POSITIONS_NUMERIC_COLUMNS:

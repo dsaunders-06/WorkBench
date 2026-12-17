@@ -28,3 +28,4 @@
 - 17 December 2026 — [A02 Gateway execution retention and Activity Flex coverage gap](../docs/reviews/a02-residual-a-gateway-reset.md)
 - 17 December 2026 — [A02 case (ii) closed recovery guard design](../docs/reviews/a02-case-ii-guard-design.md)
 - 17 December 2026 — [A09/A34/A35 swing naming and Recommend mode verification](../docs/reviews/a09-a34-a35-swing-naming.md)
+- 17 December 2026 — [Legacy swing retirement and generic time-stop backstop](architecture.md#legacy-swing-retirement-and-generic-time-stop-backstop)

@@ -59,7 +59,7 @@ OPEN_ASX = datetime(2026, 7, 23, 11, 0, tzinfo=_SYD)
 
 
 def _below_bar(strategy: str) -> StrategyScorecard:
-    """A strategy with no history at all - exactly where swing sits today."""
+    """A strategy with no history at all."""
     return build_scorecard(strategy, [], Settings(_env_file=None))
 
 
@@ -70,7 +70,7 @@ def _order() -> Order:
         side="buy",
         quantity=10.0,
         status="pending_signoff",
-        strategy="swing",
+        strategy="growth",
         reference_price=100.0,
     )
 
@@ -86,7 +86,7 @@ def test_a_paper_account_still_trades_while_it_gathers_evidence():
         _env_file=None,
         trading_mode="paper",
         execution_mode="auto",
-        autonomous_strategies="swing",
+        autonomous_strategies="growth",
     )
     gate = AutonomyGate(settings, KillSwitch(), scorecard_source=_below_bar)
 
@@ -100,7 +100,7 @@ def test_a_live_account_refuses_a_strategy_below_the_bar():
         _env_file=None,
         trading_mode="live",
         execution_mode="auto",
-        autonomous_strategies="swing",
+        autonomous_strategies="growth",
         allow_autonomous_live_trading=True,
         enforce_promotion_evidence=False,  # deliberately off, and ignored
     )

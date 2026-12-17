@@ -25,7 +25,7 @@ from datetime import date, time
 from enum import Enum
 from zoneinfo import ZoneInfo
 
-from qat.config import Settings
+from qat.config import RETIRED_STRATEGY_NAMES, Settings
 from qat.data.broker.ib_hours import parse_ib_hours
 from qat.domain.market_calendar import (
     MARKET_TIMEZONES,
@@ -34,6 +34,7 @@ from qat.domain.market_calendar import (
     regular_hours,
     trading_date,
 )
+from qat.domain.strategies.swing import strategy_display_name
 
 # (market, boundary) -> (app value, IBKR value, when measured, why accepted)
 #
@@ -253,16 +254,27 @@ def settings_checks(settings: Settings) -> list[Check]:
         checks.append(Check("market data", Status.OK, f"{source} for {settings.market}"))
 
     # --- autonomy -----------------------------------------------------------
-    promoted = [s.strip() for s in settings.autonomous_strategies.split(",") if s.strip()]
+    retired = RETIRED_STRATEGY_NAMES.intersection(
+        settings.autonomous_strategies_tuple + settings.deployed_strategies_tuple
+    )
+    promoted = [n for n in settings.autonomous_strategies_tuple if n not in RETIRED_STRATEGY_NAMES]
+    retired_detail = ""
+    if retired:
+        retired_detail = " Retired: " + ", ".join(strategy_display_name(n) for n in sorted(retired))
+        checks.append(Check("retired strategies", Status.WARN, retired_detail.strip()))
     if settings.execution_mode == "auto" and not promoted:
         checks.append(
             Check(
                 "autonomy",
                 Status.FAIL,
-                "execution_mode=auto but autonomous_strategies is EMPTY, so no strategy is "
-                "cleared and nothing will ever be executed. The session would evaluate every "
-                "signal and trade nothing - indistinguishable afterwards from a session where "
-                "the strategy found nothing.",
+                (
+                    "execution_mode=auto but autonomous_strategies has no live-eligible names, "
+                    if retired_detail
+                    else "execution_mode=auto but autonomous_strategies is EMPTY, "
+                )
+                + "so no strategy is cleared and nothing will ever be executed. The session "
+                "would evaluate every signal and trade nothing - indistinguishable afterwards "
+                "from a session where the strategy found nothing." + retired_detail,
             )
         )
     elif settings.execution_mode != "auto":

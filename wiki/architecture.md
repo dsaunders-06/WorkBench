@@ -195,3 +195,33 @@ Review after A02 release: weekly newer-versions CI check, ib_async 2.2/3 evaluat
 The **QAT Settings** desktop shortcut uses the application lock and a restricted window. The flag is handled before importing the trading runtime, main window or broker. Saves require a confirmation and affect one store at a time. The token, Activity query ID and reporting timezone go into the OS keyring. Recommend goes into the normal settings file, and the dialog reloads the effective setting with process-environment precedence. Only a click on the Flex test can request a report, through the fixed IBKR reporting service. [Operator checklist](../docs/reviews/a02-flex-portal-setup.md#qat-settings-only-start)
 
 Use **Save IBKR account** to set the paper account from the settings-only window. QAT normalises surrounding spaces and case, then requires a DU account of 5 to 12 ASCII letters or digits. The confirmation shows the old account, the new account and the settings file. QAT reloads the effective account after writing, reports any override and uses the effective value on the next explicit Flex test. The account save is local. Changing the effective account clears the previous Flex status, and an in-flight result for another account is discarded.
+
+## Legacy swing retirement and generic time-stop backstop
+
+Decision A09/A34/A35 (17 December 2026, Checkpoint B D2). The original
+EMA20/EMA50 pullback-and-reclaim strategy retains the key `swing` for research
+and historical records. The live engine skips it when it is configured, and
+no direct deployment or autonomous approval can activate it. The Workbench
+offers the strategy for backtests and walk-forward analysis. Its display name
+is **Legacy swing (research only)**. Reports retain historical evidence under
+the original key and promotion uses only trades belonging to the strategy
+being assessed. The generic replay constructs its own simulated broker,
+explicitly granting only that replay gate permission to evaluate legacy
+orders under the simulated execution rules.
+
+The generic time stop is a **backstop** for entries other than those explicitly
+attributed to `authoritative_swing`. It counts elapsed trading days using the
+existing bridge calculation. When the count reaches the configured threshold
+(default 30) it asks the broker for the position and proposes the existing
+time-stop exit if shares remain. Unknown attribution and the historical
+`swing` key still fall under the backstop. The authoritative methodology uses
+its own ten-completed-session lifecycle. Applying the generic stop to these
+entries would duplicate the methodology's exit timing, which DS chose to
+resolve using the recorded attribution only.
+
+Approving an authoritative recommendation card does not itself attribute a
+manually placed TWS order to the bridge. An unmatched broker buy received by
+OMS carries no strategy, so the resulting generic entry is subject to the
+backstop unless separately attributed. Existing records and attribution are
+preserved. See [the build review](../docs/reviews/swing-retire-option2-build.md)
+for the evidence and limits of manual-fill absorption.

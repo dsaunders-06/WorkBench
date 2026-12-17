@@ -26,7 +26,7 @@ from typing import Literal, cast
 
 import requests
 
-from qat.config import Settings
+from qat.config import RETIRED_STRATEGY_NAMES, Settings
 from qat.data import universe
 from qat.data.bar_series_feed import resolve_bar_series_feed
 from qat.data.broker.account_poller import AccountPoller
@@ -91,7 +91,7 @@ from qat.domain.strategies.multi_factor import MultiFactorStrategy
 from qat.domain.strategies.pairs_stat_arb import PairsStatArbStrategy
 from qat.domain.strategies.quality import QualityStrategy
 from qat.domain.strategies.sector_rotation import SectorRotationStrategy
-from qat.domain.strategies.swing import SwingStrategy
+from qat.domain.strategies.swing import SwingStrategy, strategy_display_name
 from qat.domain.strategies.trend_following import TrendFollowingStrategy
 from qat.domain.strategies.value import ValueStrategy
 from qat.domain.strategies.volatility import VolatilityStrategy
@@ -728,7 +728,12 @@ class Runtime:
             logger.warning(
                 "AUTONOMOUS EXECUTION IS ENABLED - qualifying orders will be signed off "
                 "without confirmation. Promoted strategies: %s",
-                ", ".join(settings.autonomous_strategies_tuple) or "none",
+                ", ".join(
+                    n
+                    for n in settings.autonomous_strategies_tuple
+                    if n not in RETIRED_STRATEGY_NAMES
+                )
+                or "none",
             )
 
         # M109. The allow list is the one setting that can silently discard a
@@ -819,10 +824,14 @@ class Runtime:
                     "QAT_DEPLOYED_STRATEGIES names %s, which do not exist and will NOT trade. "
                     "Known strategies: %s",
                     ", ".join(unknown),
-                    ", ".join(sorted(by_name)),
+                    ", ".join(strategy_display_name(n) for n in sorted(by_name)),
                 )
             for name in settings.deployed_strategies_tuple:
-                if name in by_name:
+                if name in RETIRED_STRATEGY_NAMES:
+                    logger.error(
+                        "%s is retired from live deployment; skipping configured name", name
+                    )
+                elif name in by_name:
                     engine.deploy(by_name[name])
 
         # Live-deployed set starts empty (spec §K: nothing trades until a human

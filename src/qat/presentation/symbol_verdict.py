@@ -37,6 +37,7 @@ from qat.config import Settings
 from qat.data.broker.adapter import Order, Position
 from qat.domain import market_calendar as mc
 from qat.domain.autonomy.gate import AccountState, AutonomyGate, market_for_symbol
+from qat.domain.strategies.swing import strategy_display_name
 
 
 class EligibilitySource(Protocol):
@@ -92,7 +93,7 @@ class SymbolVerdict:
         for rules in self.per_strategy:
             rows.extend(
                 {
-                    "name": f"{rules.strategy}: {c.name}",
+                    "name": f"{strategy_display_name(rules.strategy)}: {c.name}",
                     "passed": c.passed,
                     "detail": c.detail,
                 }

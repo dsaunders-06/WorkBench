@@ -22,9 +22,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from qat.config import Settings
+from qat.config import RETIRED_STRATEGY_NAMES, Settings
 from qat.domain.performance.metrics import MIN_TRADES_FOR_STATS, PerformanceStats, compute_stats
 from qat.domain.performance.trades import ClosedTrade
+from qat.domain.strategies.swing import strategy_display_name
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +44,15 @@ class StrategyScorecard:
 
     @property
     def eligible(self) -> bool:
-        return bool(self.criteria) and all(c.passed for c in self.criteria)
+        return (
+            self.strategy not in RETIRED_STRATEGY_NAMES
+            and bool(self.criteria)
+            and all(c.passed for c in self.criteria)
+        )
+
+    @property
+    def display_name(self) -> str:
+        return strategy_display_name(self.strategy)
 
     @property
     def failing(self) -> list[PromotionCriterion]:
@@ -51,8 +60,9 @@ class StrategyScorecard:
 
     @property
     def status(self) -> str:
-        """Four states, because 'promoted' and 'eligible' are independent and
-        the disagreements are the interesting cases."""
+        """Retired strategies have historical evidence only."""
+        if self.strategy in RETIRED_STRATEGY_NAMES:
+            return "historical"
         if self.currently_promoted and self.eligible:
             return "promoted"
         if self.currently_promoted and not self.eligible:
@@ -62,6 +72,8 @@ class StrategyScorecard:
         return "not-eligible"
 
     def summary_line(self) -> str:
+        if self.status == "historical":
+            return f"{self.display_name}: historical results. {self.stats.summary_line()}"
         if self.status == "promoted-below-bar":
             reasons = "; ".join(c.detail for c in self.failing)
             return f"{self.strategy}: trading unattended but no longer meets the bar - {reasons}"
@@ -77,8 +89,10 @@ def build_scorecard(
     settings: Settings | None = None,
 ) -> StrategyScorecard:
     settings = settings or Settings()
-    stats = compute_stats(trades)
-    promoted = strategy in settings.autonomous_strategies_tuple
+    stats = compute_stats([trade for trade in trades if trade.strategy == strategy])
+    promoted = (
+        strategy not in RETIRED_STRATEGY_NAMES and strategy in settings.autonomous_strategies_tuple
+    )
 
     min_trades = max(settings.promotion_min_trades, MIN_TRADES_FOR_STATS)
     criteria = [

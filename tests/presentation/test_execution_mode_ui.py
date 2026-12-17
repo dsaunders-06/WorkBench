@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt
 from qat.config import Settings
 from qat.data.macro_fred import FredMacroSource
 from qat.domain.events import KillSwitchEvent
-from qat.domain.strategies.swing import SwingStrategy
+from qat.domain.strategies.growth import GrowthStrategy
 from qat.presentation.main_window import MainWindow
 from qat.presentation.runtime import Runtime
 from qat.presentation.settings import (
@@ -36,7 +36,7 @@ def _runtime(**overrides) -> Runtime:
     # These tests are about what the banner says when something happens to an
     # app that CAN trade. With an empty deployed set the banner correctly
     # reports that nothing can (M27b).
-    runtime.strategy_engine.deploy(SwingStrategy())
+    runtime.strategy_engine.deploy(GrowthStrategy())
     return runtime
 
 
@@ -133,7 +133,7 @@ def test_saving_writes_the_mode_and_the_promoted_strategies(qtbot, monkeypatch):
     # name that matches no strategy can no longer be saved.
     for row in range(screen._strategy_model.rowCount()):
         item = screen._strategy_model.item(row)
-        if item.text() in ("swing", "breakout"):
+        if item.text() in ("growth", "breakout"):
             item.setCheckState(Qt.CheckState.Checked)
 
     written: dict[str, str] = {}
@@ -144,7 +144,7 @@ def test_saving_writes_the_mode_and_the_promoted_strategies(qtbot, monkeypatch):
     screen._on_save_clicked()
 
     assert written["QAT_EXECUTION_MODE"] == "auto"
-    assert set(written["QAT_AUTONOMOUS_STRATEGIES"].split(",")) == {"swing", "breakout"}
+    assert set(written["QAT_AUTONOMOUS_STRATEGIES"].split(",")) == {"growth", "breakout"}
 
 
 # --- Always-on banner ---------------------------------------------------------
@@ -157,17 +157,17 @@ def test_the_banner_reads_recommend_by_default(qtbot):
 
 
 def test_the_banner_reads_auto_and_names_the_promoted_strategies(qtbot):
-    window = MainWindow(_runtime(execution_mode="auto", autonomous_strategies="swing"))
+    window = MainWindow(_runtime(execution_mode="auto", autonomous_strategies="growth"))
     qtbot.addWidget(window)
     text = window.execution_banner.text()
     assert "AUTO-TRADE ACTIVE" in text
-    assert "swing" in text
+    assert "growth" in text
 
 
 async def test_the_banner_switches_to_halted_when_the_kill_switch_trips(qtbot):
     """Halted must be distinguishable from off - 'I turned it off' and 'it
     stopped itself' are different situations."""
-    runtime = _runtime(execution_mode="auto", autonomous_strategies="swing")
+    runtime = _runtime(execution_mode="auto", autonomous_strategies="growth")
     window = MainWindow(runtime)
     qtbot.addWidget(window)
     assert "AUTO-TRADE ACTIVE" in window.execution_banner.text()

@@ -45,7 +45,7 @@ def _screen(qtbot, level: str, tmp_path) -> PerformanceScreen:
 def _trade(**kwargs) -> ClosedTrade:
     base = dict(
         symbol="AMD",
-        strategy="swing",
+        strategy="growth",
         quantity=7.0,
         entry_price=510.267,
         exit_price=540.0,
@@ -183,11 +183,11 @@ def test_the_verdict_names_what_is_blocking(qtbot, tmp_path):
     from qat.presentation.performance import _verdict
 
     settings = Settings(_env_file=None, data_dir=str(tmp_path))
-    cards = build_all_scorecards({"swing": [_trade()]}, settings)
+    cards = build_all_scorecards({"growth": [_trade()]}, settings)
 
     verdict = _verdict(cards[0])
 
-    assert "swing" in verdict
+    assert "growth" in verdict
     assert "Waiting on:" in verdict or "clears the bar" in verdict
 
 
@@ -204,7 +204,7 @@ async def test_a_trade_with_no_strategy_is_explained_rather_than_silently_droppe
     ones a strategy owns. Both are right and they disagree - and after M81 a
     position opened at the broker guarantees it happens."""
     screen = _screen(qtbot, "standard", tmp_path)
-    _record(screen.runtime.trade_ledger, strategy="swing")
+    _record(screen.runtime.trade_ledger, strategy="growth")
     _record(screen.runtime.trade_ledger, symbol="MNST", strategy=None)
 
     screen.refresh()
@@ -219,7 +219,7 @@ async def test_a_trade_with_no_strategy_is_explained_rather_than_silently_droppe
 async def test_the_note_stays_hidden_when_the_counts_agree(qtbot, tmp_path):
     """A note that is always on screen stops being read - the M69 rule."""
     screen = _screen(qtbot, "standard", tmp_path)
-    _record(screen.runtime.trade_ledger, strategy="swing")
+    _record(screen.runtime.trade_ledger, strategy="growth")
 
     screen.refresh()
 

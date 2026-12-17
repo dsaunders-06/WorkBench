@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from qat import env_file, security
-from qat.config import Settings
+from qat.config import RETIRED_STRATEGY_NAMES, Settings
 from qat.domain.ai_advisory.llm_engine import LocalEngine, normalize_openai_base_url
 from qat.paths import app_dir, env_path
 from qat.presentation import theme
@@ -1046,6 +1046,8 @@ class SettingsScreen(QWidget):
         self.autonomous_strategies_combo.setModel(self._strategy_model)
         cleared = set(settings.autonomous_strategies_tuple)
         for strategy in self.runtime.available_strategies:
+            if strategy.name in RETIRED_STRATEGY_NAMES:
+                continue
             item = QStandardItem(strategy.name)
             item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
             item.setData(

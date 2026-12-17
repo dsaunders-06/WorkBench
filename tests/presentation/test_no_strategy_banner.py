@@ -11,13 +11,13 @@ from __future__ import annotations
 import logging
 
 from qat.config import Settings
-from qat.domain.strategies.swing import SwingStrategy
+from qat.domain.strategies.growth import GrowthStrategy
 from qat.presentation.main_window import MainWindow
 from qat.presentation.runtime import Runtime
 
 
 def _runtime(**overrides) -> Runtime:
-    base = {"_env_file": None, "execution_mode": "auto", "autonomous_strategies": "swing"}
+    base = {"_env_file": None, "execution_mode": "auto", "autonomous_strategies": "growth"}
     base.update(overrides)
     return Runtime.build_demo(settings=Settings(**base))  # type: ignore[arg-type]
 
@@ -42,20 +42,20 @@ def test_deploying_clears_the_banner_immediately(qtbot):
     qtbot.addWidget(window)
     assert "NO STRATEGY DEPLOYED" in window.execution_banner.text()
 
-    runtime.strategy_engine.deploy(SwingStrategy())
+    runtime.strategy_engine.deploy(GrowthStrategy())
 
     assert "AUTO-TRADE ACTIVE" in window.execution_banner.text()
 
 
 def test_undeploying_the_last_strategy_brings_the_banner_back(qtbot):
     runtime = _runtime()
-    swing = SwingStrategy()
-    runtime.strategy_engine.deploy(swing)
+    growth = GrowthStrategy()
+    runtime.strategy_engine.deploy(growth)
     window = MainWindow(runtime)
     qtbot.addWidget(window)
     assert "AUTO-TRADE ACTIVE" in window.execution_banner.text()
 
-    runtime.strategy_engine.undeploy(swing)
+    runtime.strategy_engine.undeploy(growth)
 
     assert "NO STRATEGY DEPLOYED" in window.execution_banner.text()
 
@@ -87,31 +87,31 @@ async def test_the_engine_warns_at_startup_when_nothing_is_deployed(caplog):
 
 async def test_the_engine_names_the_deployed_set_at_startup(caplog):
     runtime = _runtime()
-    runtime.strategy_engine.deploy(SwingStrategy())
+    runtime.strategy_engine.deploy(GrowthStrategy())
 
     with caplog.at_level(logging.INFO, logger="qat.domain.strategies.engine"):
         await runtime.strategy_engine.start()
         await runtime.strategy_engine.stop()
 
-    assert "Deployed strategies: swing" in caplog.text
+    assert "Deployed strategies: growth" in caplog.text
 
 
 def test_deploying_is_logged_with_the_resulting_set(caplog):
     runtime = _runtime()
 
     with caplog.at_level(logging.INFO, logger="qat.domain.strategies.engine"):
-        runtime.strategy_engine.deploy(SwingStrategy())
+        runtime.strategy_engine.deploy(GrowthStrategy())
 
-    assert "DEPLOYED swing" in caplog.text
+    assert "DEPLOYED growth" in caplog.text
 
 
 def test_deploying_twice_is_a_no_op(caplog):
     runtime = _runtime()
-    swing = SwingStrategy()
-    runtime.strategy_engine.deploy(swing)
+    growth = GrowthStrategy()
+    runtime.strategy_engine.deploy(growth)
 
     with caplog.at_level(logging.INFO, logger="qat.domain.strategies.engine"):
-        runtime.strategy_engine.deploy(swing)
+        runtime.strategy_engine.deploy(growth)
 
-    assert runtime.strategy_engine.strategies == [swing]
+    assert runtime.strategy_engine.strategies == [growth]
     assert "DEPLOYED" not in caplog.text

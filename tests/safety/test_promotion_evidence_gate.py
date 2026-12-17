@@ -26,7 +26,7 @@ _BASE = datetime(2026, 7, 20, 16, 0, tzinfo=UTC)
 def _trade(pnl_per_share: float, day: int = 0) -> ClosedTrade:
     return ClosedTrade(
         symbol="AAA.AX",
-        strategy="swing",
+        strategy="growth",
         quantity=10.0,
         entry_price=100.0,
         exit_price=100.0 + pnl_per_share,
@@ -50,7 +50,7 @@ def _settings(**overrides) -> Settings:
     base = {
         "_env_file": None,
         "execution_mode": "auto",
-        "autonomous_strategies": "swing",
+        "autonomous_strategies": "growth",
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
@@ -72,7 +72,7 @@ def _order(side: str = "buy") -> Order:
         order_id="o1",
         status="pending_signoff",
         reference_price=100.0,
-        strategy="swing",
+        strategy="growth",
     )
 
 

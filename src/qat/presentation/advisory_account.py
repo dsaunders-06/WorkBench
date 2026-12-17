@@ -41,6 +41,7 @@ from typing import Any
 
 import pandas as pd
 
+from qat.config import RETIRED_STRATEGY_NAMES
 from qat.data.broker.account_poller import AccountSnapshot
 from qat.data.broker.adapter import Position
 from qat.domain.autonomy.gate import AccountState, AutonomyGate
@@ -381,7 +382,9 @@ def build_symbol_verdict(
         # deployed strategy could ever place one.
         by_name = {s.name: s for s in runtime.available_strategies}
         deployed = [
-            by_name[name] for name in runtime.settings.deployed_strategies_tuple if name in by_name
+            by_name[name]
+            for name in runtime.settings.deployed_strategies_tuple
+            if name in by_name and name not in RETIRED_STRATEGY_NAMES
         ]
 
         gate = getattr(runtime, "autonomy_gate", None)

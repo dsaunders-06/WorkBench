@@ -31,7 +31,7 @@ def _settings(**overrides) -> Settings:
     base = {
         "_env_file": None,
         "execution_mode": "auto",
-        "autonomous_strategies": "swing",
+        "autonomous_strategies": "growth",
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
@@ -41,7 +41,7 @@ def _order(
     side: str = "buy",
     symbol: str = "BHP.AX",
     quantity: float = 10.0,
-    strategy: str | None = "swing",
+    strategy: str | None = "growth",
     reference_price: float | None = 100.0,
     status: str = "pending_signoff",
     order_type: str = "market",
@@ -165,7 +165,7 @@ def test_the_symbol_suffix_routes_to_asx_and_other_symbols_fail_closed():
     with pytest.raises(ValueError, match="ASX symbol required"):
         market_for_symbol("AAPL")
 
-    gate = _gate(_settings(autonomous_strategies="swing"))
+    gate = _gate(_settings(autonomous_strategies="growth"))
     asx_decision = gate.evaluate(_order(symbol="BHP.AX"), _account(), now=OPEN_ASX)
     assert asx_decision.allowed is True
 
@@ -174,7 +174,7 @@ def test_the_symbol_suffix_routes_to_asx_and_other_symbols_fail_closed():
 
 
 def test_an_unpromoted_strategy_blocks_a_buy():
-    gate = _gate(_settings(autonomous_strategies="swing"))
+    gate = _gate(_settings(autonomous_strategies="growth"))
     decision = gate.evaluate(_order(strategy="momentum"), _account(), now=OPEN_ASX)
     assert decision.allowed is False
     assert "not on the autonomous list" in decision.reason
@@ -193,8 +193,8 @@ def test_an_order_with_no_strategy_attribution_blocks():
 
 
 def test_promotion_is_per_strategy_not_all_or_nothing():
-    gate = _gate(_settings(autonomous_strategies="swing,breakout"))
-    assert gate.evaluate(_order(strategy="swing"), _account(), now=OPEN_ASX).allowed
+    gate = _gate(_settings(autonomous_strategies="growth,breakout"))
+    assert gate.evaluate(_order(strategy="growth"), _account(), now=OPEN_ASX).allowed
     assert gate.evaluate(_order(strategy="breakout"), _account(), now=OPEN_ASX).allowed
     assert not gate.evaluate(_order(strategy="momentum"), _account(), now=OPEN_ASX).allowed
 

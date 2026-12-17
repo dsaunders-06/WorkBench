@@ -67,7 +67,7 @@ def _candidate() -> OrderCandidate:
         win_rate=0.6,
         win_loss_ratio=2.0,
         candidate_returns=pd.Series([0.001] * 30, index=dates),
-        strategy="swing",
+        strategy="growth",
         stop_price=95.0,
     )
 
@@ -77,7 +77,7 @@ async def test_an_order_blocked_by_the_phase_is_signed_once_the_phase_turns(tmp_
     settings = Settings(
         _env_file=None,
         execution_mode="auto",
-        autonomous_strategies="swing",
+        autonomous_strategies="growth",
         max_single_name_concentration_pct=1.0,
     )
     bus = EventBus()
@@ -114,7 +114,7 @@ async def test_an_order_blocked_by_the_phase_is_signed_once_the_phase_turns(tmp_
 @pytest.mark.asyncio
 async def test_the_retry_stops_cleanly(tmp_path):
     """The sweep is a background task; stop() must not leave it running."""
-    settings = Settings(_env_file=None, execution_mode="auto", autonomous_strategies="swing")
+    settings = Settings(_env_file=None, execution_mode="auto", autonomous_strategies="growth")
     bus = EventBus()
     switch = KillSwitch()
     oms = OMS(_Broker(), RiskEngine(bus, switch, settings=settings), switch, bus=bus)

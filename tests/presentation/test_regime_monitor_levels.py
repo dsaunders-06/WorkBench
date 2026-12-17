@@ -7,7 +7,7 @@ anything trades.
 **Eligibility is not the label.** Since M27b it is probability MASS, summed
 across a strategy's suitable regimes against a 0.5 threshold, because the label
 is one draw from a distribution and collapsing to it turns a near-tie into a
-certainty. So an operator reading "Regime: bull" and inferring swing is trading
+certainty. So an operator reading "Regime: bull" and inferring momentum is trading
 can be wrong in either direction - and a strategy silently ineligible for a
 whole session looks exactly like one that found no setup.
 
@@ -32,7 +32,7 @@ def _runtime(tmp_path, level: UiLevel) -> Runtime:
             _env_file=None,
             data_dir=str(tmp_path),
             ui_level=level.label.lower(),
-            deployed_strategies="swing",
+            deployed_strategies="momentum",
         )
     )
 
@@ -58,19 +58,19 @@ async def _publish(screen: RegimeMonitorScreen, event: RegimeEvent) -> None:
 
 
 def _bull_event() -> RegimeEvent:
-    """A distribution whose mass sits mostly in swing's suitable regimes."""
+    """A distribution whose mass sits mostly in momentum's suitable regimes."""
     return RegimeEvent(
         label="bull",
-        probs={"bull": 0.45, "sideways": 0.17, "high_vol": 0.20, "bear": 0.18},
+        probs={"bull": 0.45, "low_vol": 0.17, "high_vol": 0.20, "bear": 0.18},
         exposure_scalar=1.0,
     )
 
 
 def _bear_event() -> RegimeEvent:
-    """Mass sits outside them, so swing must read as not permitted."""
+    """Mass sits outside them, so momentum must read as not permitted."""
     return RegimeEvent(
         label="bear",
-        probs={"bear": 0.55, "high_vol": 0.25, "bull": 0.12, "sideways": 0.08},
+        probs={"bear": 0.55, "high_vol": 0.25, "bull": 0.12, "low_vol": 0.08},
         exposure_scalar=0.4,
     )
 
@@ -88,7 +88,7 @@ async def test_eligibility_is_stated_at_every_level(qtbot, tmp_path, level):
     await _publish(screen, _bull_event())
 
     assert screen.eligibility_label.isVisible() is True
-    assert "swing" in screen.eligibility_label.text().lower()
+    assert "momentum" in screen.eligibility_label.text().lower()
 
 
 async def test_a_permitting_regime_says_so(qtbot, tmp_path):
@@ -101,7 +101,7 @@ async def test_a_permitting_regime_says_so(qtbot, tmp_path):
 
 
 async def test_a_forbidding_regime_says_so(qtbot, tmp_path):
-    """The case that matters. The label reads 'bear' and swing stops trading -
+    """The case that matters. The label reads 'bear' and momentum stops trading -
     which today the operator could only infer."""
     screen = _screen(qtbot, tmp_path, UiLevel.STANDARD)
 

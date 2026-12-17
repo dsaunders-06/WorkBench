@@ -288,7 +288,7 @@ async def test_an_adopted_position_stopping_out_becomes_a_closed_trade(tmp_path)
         ),
         encoding="utf-8",
     )
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     bus = EventBus()
     switch = KillSwitch()
     ledger = TradeLedger(bus, tmp_path, settings=settings)
@@ -310,7 +310,7 @@ async def test_an_adopted_position_stopping_out_becomes_a_closed_trade(tmp_path)
     assert trades[0].entry_price == pytest.approx(50.0)
     assert trades[0].exit_price == pytest.approx(44.80)
     # Attributed, or the per-strategy promotion gate still counts nothing.
-    assert trades[0].strategy == "swing"
+    assert trades[0].strategy == "growth"
     assert switch.tripped is False
 
 
@@ -338,7 +338,7 @@ async def test_a_stop_that_fired_while_the_app_was_down_becomes_a_closed_trade(t
     re-baselines what is HELD while saying nothing about what closed. The trade
     was simply gone."""
     _entries_file(tmp_path)
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
 
     # --- session one: the app runs, then stops -----------------------------
     bus_one = EventBus()
@@ -402,7 +402,7 @@ async def test_a_replayed_exit_is_not_recorded_twice_by_the_next_restart(tmp_pat
     recorded. Recording a closed trade twice would inflate the very count the
     promotion gate reads, so the absorbed ids are remembered too."""
     _entries_file(tmp_path)
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     broker = MockBroker(seed=1)
     broker._positions["OLD"] = Position(symbol="OLD", quantity=20.0, avg_price=50.0)
     broker._resting_stops["OLD"] = 45.0
@@ -448,7 +448,7 @@ async def test_a_replayed_exit_is_not_recorded_twice_by_the_next_restart(tmp_pat
 async def test_restart_replays_the_whole_cumulative_exit_not_its_first_piece(tmp_path, reverse):
     """The TNE failure: the first execution must not size the restored lot."""
     _entries_file(tmp_path)
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     broker = MockBroker(seed=1)
     stamp = datetime.now(UTC) - timedelta(minutes=1)
     snapshots = [
@@ -496,7 +496,7 @@ async def test_startup_replay_retries_a_fill_snapshot_that_changes_between_queri
     The result was a false 40-share close with 60 synthetic shares left open.
     """
     _entries_file(tmp_path)
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     broker = MockBroker(seed=1)
     stamp = datetime.now(UTC) - timedelta(minutes=1)
     full = BrokerFill("exit-1", "OLD", "sell", 100.0, 44.5, stamp)
@@ -533,7 +533,7 @@ async def test_startup_replay_retries_a_fill_snapshot_that_changes_between_queri
 async def test_startup_replay_fails_closed_when_fill_snapshots_never_stabilise(tmp_path):
     """An unstable broker view must not create a ledger fact or move the watermark."""
     _entries_file(tmp_path)
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     broker = MockBroker(seed=1)
     stamp = datetime.now(UTC) - timedelta(minutes=1)
     full = BrokerFill("exit-1", "OLD", "sell", 100.0, 44.5, stamp)
@@ -576,7 +576,7 @@ async def test_startup_replay_fails_closed_when_fill_snapshots_never_stabilise(t
 async def test_startup_replay_fails_closed_when_positions_move_around_the_fill_snapshot(tmp_path):
     """Matching fill reads are not coherent when held quantities change around them."""
     _entries_file(tmp_path)
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     broker = MockBroker(seed=1)
     stamp = datetime.now(UTC) - timedelta(minutes=1)
     full = BrokerFill("exit-1", "OLD", "sell", 100.0, 44.5, stamp)
@@ -640,7 +640,7 @@ async def test_a_position_with_no_entry_record_is_named_not_invented(tmp_path):
     """The broker knows what it paid but not when it was bought. A fabricated
     open date would put invented holding periods into the evidence the trial
     exists to produce, so the position is skipped and said out loud."""
-    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="swing")
+    settings = Settings(_env_file=None, data_dir=str(tmp_path), deployed_strategies="growth")
     bus = EventBus()
     switch = KillSwitch()
     ledger = TradeLedger(bus, tmp_path, settings=settings)

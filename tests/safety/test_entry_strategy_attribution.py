@@ -9,7 +9,7 @@ use `replace(entry, price=...)`, which preserves whatever strategy is there.
 The held-over question was whether that means those positions close
 unattributed. Measured: it does not, TODAY. `restore_open_lots` passes
 `entry.strategy or self._sole_deployed_strategy()`, and with `swing` the only
-deployed strategy the fallback credits swing to all of them. CVS proves it end
+deployed strategy the fallback credited swing to all of them. CVS proved it end
 to end - it appears in `open_position_entries.json.bak-pre-m33b` with no
 strategy field at all and closed as `swing`.
 
@@ -21,7 +21,7 @@ M85 retroactively unattributes every one of them** - `closed_trades(strategy=)`
 matches exactly, so a None counts towards no promotion gate. With a ten-day minimum
 hold those nine will still be held when activation is considered.
 
-That the nine are swing is recorded fact, not a guess: `decision_journal.csv`
+That the nine were swing is recorded fact, not a guess: `decision_journal.csv`
 carries `strategy=swing` for each, with `signed_off` transmit timestamps
 matching `opened_at` to the second.
 
@@ -49,6 +49,7 @@ from qat.domain.risk_engine.kill_switch import KillSwitch
 
 # The live record's shape, reduced to three positions: two written before M49
 # and so carrying null, one written after it and so carrying swing.
+# Tests of the live fallback now use a permitted strategy, growth.
 _LIVE_SHAPE = {
     "JNJ": {
         "opened_at": "2026-08-01T01:08:21+10:00",
@@ -122,9 +123,9 @@ def _bridge(data_dir: Path, record: dict[str, dict], deployed: str):
 
 def test_the_fallback_resolves_the_only_deployed_strategy(tmp_path):
     _write_record(tmp_path, _LIVE_SHAPE)
-    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "swing")
+    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "growth")
 
-    assert bridge._sole_deployed_strategy() == "swing"
+    assert bridge._sole_deployed_strategy() == "growth"
 
 
 def test_the_fallback_refuses_to_guess_between_two(tmp_path):
@@ -132,7 +133,7 @@ def test_the_fallback_refuses_to_guess_between_two(tmp_path):
     unknown, and guessing would put a fabricated attribution into a per-strategy
     promotion decision."""
     _write_record(tmp_path, _LIVE_SHAPE)
-    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "swing,price_action")
+    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "growth,price_action")
 
     assert bridge._sole_deployed_strategy() is None
 
@@ -141,15 +142,15 @@ def test_the_fallback_refuses_to_guess_between_two(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_null_record_restores_attributed_while_swing_is_alone(tmp_path):
-    """Today's live state. Nothing is being lost right now, and this is why."""
+async def test_a_null_record_restores_attributed_while_growth_is_alone(tmp_path):
+    """A sole permitted deployment can still recover missing attribution."""
     _write_record(tmp_path, _LIVE_SHAPE)
-    bridge, ledger = _bridge(tmp_path, _LIVE_SHAPE, "swing")
+    bridge, ledger = _bridge(tmp_path, _LIVE_SHAPE, "growth")
 
     await bridge.restore_open_lots()
 
-    assert ledger.open_lots("JNJ")[0].strategy == "swing"
-    assert ledger.open_lots("AMD")[0].strategy == "swing"
+    assert ledger.open_lots("JNJ")[0].strategy == "growth"
+    assert ledger.open_lots("AMD")[0].strategy == "growth"
 
 
 @pytest.mark.asyncio
@@ -157,16 +158,16 @@ async def test_the_heal_survives_a_second_strategy_being_deployed(tmp_path):
     """The whole point. Once the resolution is written down, activating M84 or
     M85 cannot take it away - the record answers, so the fallback is not asked."""
     _write_record(tmp_path, _LIVE_SHAPE)
-    healed, _ = _bridge(tmp_path, _LIVE_SHAPE, "swing")
+    healed, _ = _bridge(tmp_path, _LIVE_SHAPE, "growth")
     await healed.reconcile_entry_strategies()
 
     # A later launch, with a second strategy now deployed, reading the record
     # the first one left behind.
-    later, ledger = _bridge(tmp_path, _LIVE_SHAPE, "swing,price_action")
+    later, ledger = _bridge(tmp_path, _LIVE_SHAPE, "growth,price_action")
     await later.restore_open_lots()
 
-    assert ledger.open_lots("JNJ")[0].strategy == "swing"
-    assert ledger.open_lots("AMD")[0].strategy == "swing"
+    assert ledger.open_lots("JNJ")[0].strategy == "growth"
+    assert ledger.open_lots("AMD")[0].strategy == "growth"
 
 
 @pytest.mark.asyncio
@@ -174,10 +175,10 @@ async def test_the_closed_trade_counts_towards_the_gate_after_the_heal(tmp_path)
     """End to end, because an attributed lot is not the deliverable - a closed
     trade the promotion gate can count is."""
     _write_record(tmp_path, _LIVE_SHAPE)
-    healed, _ = _bridge(tmp_path, _LIVE_SHAPE, "swing")
+    healed, _ = _bridge(tmp_path, _LIVE_SHAPE, "growth")
     await healed.reconcile_entry_strategies()
 
-    later, ledger = _bridge(tmp_path, _LIVE_SHAPE, "swing,price_action")
+    later, ledger = _bridge(tmp_path, _LIVE_SHAPE, "growth,price_action")
     await later.restore_open_lots()
     await ledger._on_fill(
         OrderFilledEvent(
@@ -192,8 +193,8 @@ async def test_the_closed_trade_counts_towards_the_gate_after_the_heal(tmp_path)
         )
     )
 
-    assert ledger.strategies() == ["swing"]
-    assert len(ledger.closed_trades(strategy="swing")) == 1
+    assert ledger.strategies() == ["growth"]
+    assert len(ledger.closed_trades(strategy="growth")) == 1
 
 
 # --- what the heal writes, and what it refuses to write -----------------------
@@ -204,14 +205,14 @@ async def test_the_resolved_strategy_reaches_the_file(tmp_path):
     """Written on the spot rather than held in memory: this file exists
     precisely for the restart that was not planned."""
     path = _write_record(tmp_path, _LIVE_SHAPE)
-    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "swing")
+    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "growth")
 
     healed = await bridge.reconcile_entry_strategies()
 
     assert sorted(healed) == ["AMD", "JNJ"]
     on_disk = json.loads(path.read_text(encoding="utf-8"))
-    assert on_disk["JNJ"]["strategy"] == "swing"
-    assert on_disk["AMD"]["strategy"] == "swing"
+    assert on_disk["JNJ"]["strategy"] == "growth"
+    assert on_disk["AMD"]["strategy"] == "growth"
 
 
 @pytest.mark.asyncio
@@ -233,7 +234,7 @@ async def test_it_refuses_to_guess_and_says_which_positions_are_exposed(tmp_path
     naming the symbols is what makes activating a second strategy a visible
     cost rather than a discovered one."""
     path = _write_record(tmp_path, _LIVE_SHAPE)
-    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "swing,price_action")
+    bridge, _ = _bridge(tmp_path, _LIVE_SHAPE, "growth,price_action")
 
     with caplog.at_level("WARNING"):
         healed = await bridge.reconcile_entry_strategies()
@@ -252,7 +253,7 @@ async def test_it_refuses_to_guess_and_says_which_positions_are_exposed(tmp_path
 @pytest.mark.asyncio
 async def test_a_missing_record_is_not_an_error(tmp_path):
     """A first run, or a machine whose previous session opened nothing."""
-    bridge, _ = _bridge(tmp_path, {}, "swing")
+    bridge, _ = _bridge(tmp_path, {}, "growth")
 
     assert await bridge.reconcile_entry_strategies() == []
 
@@ -263,7 +264,7 @@ async def test_the_heal_runs_before_lots_are_restored(tmp_path):
     the lot is built from the record, so a record healed afterwards heals
     nothing that matters until the next launch."""
     _write_record(tmp_path, _LIVE_SHAPE)
-    bridge, ledger = _bridge(tmp_path, _LIVE_SHAPE, "swing")
+    bridge, ledger = _bridge(tmp_path, _LIVE_SHAPE, "growth")
 
     order: list[str] = []
     original_heal = bridge.reconcile_entry_strategies
@@ -286,4 +287,4 @@ async def test_the_heal_runs_before_lots_are_restored(tmp_path):
         bridge._warm_task.cancel()
 
     assert order[: order.index("restore") + 1] == ["heal", "restore"]
-    assert ledger.open_lots("JNJ")[0].strategy == "swing"
+    assert ledger.open_lots("JNJ")[0].strategy == "growth"

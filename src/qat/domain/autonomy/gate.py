@@ -27,11 +27,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from qat.config import Settings
+from qat.config import RETIRED_STRATEGY_NAMES, Settings
 from qat.data.broker.adapter import Order
+from qat.data.broker.simulated_broker import SimulatedBroker
 from qat.domain import market_calendar as mc
 from qat.domain.performance.scorecard import StrategyScorecard
 from qat.domain.risk_engine.kill_switch import KillSwitch
+from qat.domain.strategies.swing import strategy_display_name
 
 
 def market_for_symbol(symbol: str) -> mc.Market:
@@ -70,7 +72,12 @@ class AutonomyGate:
         clock: Callable[[], datetime] | None = None,
         scorecard_source: Callable[[str], StrategyScorecard | None] | None = None,
         last_print_source: Callable[[str], datetime | None] | None = None,
+        *,
+        research_broker: SimulatedBroker | None = None,
     ) -> None:
+        if research_broker is not None and type(research_broker) is not SimulatedBroker:
+            raise ValueError("Research permission requires the replay's simulated broker")
+        self._research_broker = research_broker
         self.settings = settings
         self.kill_switch = kill_switch
         # Supplied as a callable rather than a ledger reference so the gate
@@ -118,6 +125,11 @@ class AutonomyGate:
             return block("execution mode is 'recommend' - orders await human sign-off")
         if self.settings.is_live and not self.settings.allow_autonomous_live_trading:
             return block("autonomous execution is not permitted on a live account")
+        if order.strategy is not None and order.strategy in RETIRED_STRATEGY_NAMES:
+            if self._research_broker is None:
+                return block(
+                    f"{strategy_display_name(order.strategy)} is retired from live trading"
+                )
         if self.kill_switch.tripped:
             return block(f"kill-switch active: {self.kill_switch.reason}")
         if order.status != "pending_signoff":
@@ -225,7 +237,11 @@ class AutonomyGate:
         if not session.is_autonomous_eligible:
             return block(f"session phase '{phase}' is not eligible for unattended execution")
 
-        promoted = self.settings.autonomous_strategies_tuple
+        promoted = tuple(
+            name
+            for name in self.settings.autonomous_strategies_tuple
+            if self._research_broker is not None or name not in RETIRED_STRATEGY_NAMES
+        )
         if not order.strategy:
             return block("order carries no strategy attribution, so it cannot be promoted")
         if order.strategy not in promoted:

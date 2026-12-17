@@ -34,7 +34,7 @@ _BASE = datetime(2026, 7, 20, 16, 0, tzinfo=UTC)
 def _trade(
     pnl_per_share: float,
     *,
-    strategy: str = "swing",
+    strategy: str = "growth",
     stop_distance: float = 5.0,
     quantity: float = 10.0,
     day: int = 0,
@@ -134,7 +134,7 @@ def test_sharpe_is_none_without_enough_samples():
 
 
 def test_a_strategy_with_no_history_is_not_eligible():
-    card = build_scorecard("swing", [], _settings())
+    card = build_scorecard("growth", [], _settings())
     assert card.eligible is False
     assert card.status == "not-eligible"
     assert any("closed trades" in c.detail for c in card.failing)
@@ -142,20 +142,20 @@ def test_a_strategy_with_no_history_is_not_eligible():
 
 def test_a_thin_but_profitable_record_is_still_not_eligible():
     """Profitability over five trades is not evidence."""
-    card = build_scorecard("swing", [_trade(20.0) for _ in range(5)], _settings())
+    card = build_scorecard("growth", [_trade(20.0) for _ in range(5)], _settings())
     assert card.eligible is False
 
 
 def test_a_strong_record_is_eligible():
     trades = [_trade(10.0) for _ in range(24)] + [_trade(-5.0) for _ in range(8)]
-    card = build_scorecard("swing", trades, _settings())
+    card = build_scorecard("growth", trades, _settings())
     assert card.eligible is True, card.failing
     assert card.status == "eligible"
 
 
 def test_a_losing_strategy_is_not_eligible():
     trades = [_trade(-5.0) for _ in range(30)] + [_trade(2.0) for _ in range(5)]
-    card = build_scorecard("swing", trades, _settings())
+    card = build_scorecard("growth", trades, _settings())
     assert card.eligible is False
     assert any("positive" in c.detail for c in card.failing)
 
@@ -163,14 +163,14 @@ def test_a_losing_strategy_is_not_eligible():
 def test_one_catastrophic_loss_blocks_promotion_despite_a_good_average():
     """A good average hides a single trade that could reverse it."""
     trades = [_trade(10.0) for _ in range(34)] + [_trade(-300.0)]
-    card = build_scorecard("swing", trades, _settings())
+    card = build_scorecard("growth", trades, _settings())
     assert card.eligible is False
     assert any("worst loss" in c.detail for c in card.failing)
 
 
 def test_a_strategy_with_no_measurable_r_cannot_be_promoted():
     trades = [_trade(10.0, stop_distance=0.0) for _ in range(40)]
-    card = build_scorecard("swing", trades, _settings())
+    card = build_scorecard("growth", trades, _settings())
     assert card.eligible is False
     assert any("measurable stop" in c.detail for c in card.failing)
 
@@ -179,17 +179,17 @@ def test_a_missing_average_r_says_which_of_the_three_reasons_applies():
     """Telling an operator 'no measurable stop' when every trade has one, and
     the real problem is a four-trade sample, sends them hunting a bug that is
     not there."""
-    none_yet = build_scorecard("swing", [], _settings())
+    none_yet = build_scorecard("growth", [], _settings())
     assert any("no closed trades yet" in c.detail for c in none_yet.criteria)
 
     no_stops = build_scorecard(
-        "swing", [_trade(10.0, stop_distance=0.0) for _ in range(10)], _settings()
+        "growth", [_trade(10.0, stop_distance=0.0) for _ in range(10)], _settings()
     )
     assert any(
         "none of the 10 closed trades had a measurable stop" in c.detail for c in no_stops.criteria
     )
 
-    too_few = build_scorecard("swing", [_trade(10.0) for _ in range(3)], _settings())
+    too_few = build_scorecard("growth", [_trade(10.0) for _ in range(3)], _settings())
     detail = next(c.detail for c in too_few.criteria if c.name == "average R")
     assert "too few to average R" in detail
     assert "measurable stop" not in detail
@@ -199,7 +199,7 @@ def test_promoted_but_failing_is_its_own_visible_state():
     """The most important row on the screen: trading unattended on a record
     that no longer supports it."""
     card = build_scorecard(
-        "swing", [_trade(-5.0) for _ in range(40)], _settings(autonomous_strategies="swing")
+        "growth", [_trade(-5.0) for _ in range(40)], _settings(autonomous_strategies="growth")
     )
     assert card.status == "promoted-below-bar"
     assert "no longer meets the bar" in card.summary_line()
@@ -207,15 +207,15 @@ def test_promoted_but_failing_is_its_own_visible_state():
 
 def test_a_promoted_strategy_with_no_trades_still_gets_a_scorecard():
     """It would otherwise be invisible precisely because it has no data."""
-    cards = build_all_scorecards({}, _settings(autonomous_strategies="swing"))
-    assert [c.strategy for c in cards] == ["swing"]
+    cards = build_all_scorecards({}, _settings(autonomous_strategies="growth"))
+    assert [c.strategy for c in cards] == ["growth"]
     assert cards[0].status == "promoted-below-bar"
 
 
 def test_the_thresholds_are_configurable_and_load_bearing():
     trades = [_trade(10.0) for _ in range(24)] + [_trade(-5.0) for _ in range(8)]
-    assert build_scorecard("swing", trades, _settings()).eligible is True
-    strict = build_scorecard("swing", trades, _settings(promotion_min_trades=500))
+    assert build_scorecard("growth", trades, _settings()).eligible is True
+    strict = build_scorecard("growth", trades, _settings(promotion_min_trades=500))
     assert strict.eligible is False
 
 
@@ -238,10 +238,10 @@ def test_a_report_covers_only_its_own_period():
 
 
 def test_a_report_breaks_results_down_by_strategy():
-    trades = [_trade(10.0, strategy="swing"), _trade(-5.0, strategy="momentum")]
+    trades = [_trade(10.0, strategy="growth"), _trade(-5.0, strategy="momentum")]
     report = build_report("daily", "Test day", trades, [], _BASE.date(), _BASE.date())
-    assert set(report.by_strategy) == {"swing", "momentum"}
-    assert "**swing**" in report.to_markdown()
+    assert set(report.by_strategy) == {"growth", "momentum"}
+    assert "**growth**" in report.to_markdown()
 
 
 def test_a_report_shows_the_equity_move():

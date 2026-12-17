@@ -46,7 +46,7 @@ from typing import Any, Literal, NamedTuple, Protocol, cast
 
 import pandas as pd
 
-from qat.config import Settings
+from qat.config import RETIRED_STRATEGY_NAMES, Settings
 from qat.data.bars import MultiSymbolAggregator, floor_to_interval
 from qat.data.broker.adapter import BrokerFill, Position
 from qat.data.earnings import EarningsCalendar, NullEarningsCalendar
@@ -1062,7 +1062,11 @@ class SignalToOrderBridge:
         fabricated attribution into a per-strategy promotion decision.
         """
         deployed = self.settings.deployed_strategies_tuple
-        return deployed[0] if len(deployed) == 1 else None
+        return (
+            deployed[0]
+            if len(deployed) == 1 and deployed[0] not in RETIRED_STRATEGY_NAMES
+            else None
+        )
 
     def return_series(self, symbols: Iterable[str]) -> dict[str, pd.Series]:
         """The daily return series this bridge feeds the risk engine.
@@ -1603,6 +1607,8 @@ class SignalToOrderBridge:
         entry = self._entries.get(symbol)
         if entry is None or symbol in self._time_stopped:
             return
+        if entry.strategy == "authoritative_swing":
+            return
         if _trading_days_between(entry.opened_at, now) < self.settings.time_stop_trading_days:
             return
 
@@ -1613,7 +1619,7 @@ class SignalToOrderBridge:
             return
         self._time_stopped.add(symbol)
         logger.info(
-            "TIME STOP on %s after %d trading days - exiting a thesis that never resolved",
+            "TIME STOP BACKSTOP on %s after %d trading days - exiting a thesis that never resolved",
             symbol,
             self.settings.time_stop_trading_days,
         )

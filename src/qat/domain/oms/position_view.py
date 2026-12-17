@@ -41,6 +41,7 @@ from qat.domain.display_dates import format_display_date
 from qat.domain.oms.signal_bridge import PositionEntry, _trading_days_between, minimum_hold_status
 from qat.domain.risk_engine.governor import ExposureSnapshot
 from qat.domain.strategies.base import Strategy
+from qat.domain.strategies.swing import strategy_display_name
 
 # How close a time stop has to be before it is worth a row on the panel. Any
 # further out and it is permanent furniture rather than something to act on -
@@ -94,6 +95,7 @@ class PositionView:
     currency: str = ""
     qat_holding: bool = True
     mark_observed_at: datetime | None = None
+    strategy_label: str | None = None
 
 
 def _first_session_that_clears(opened_at: datetime, trading_days: int) -> date:
@@ -170,7 +172,7 @@ def _notes(
         # and would be noise on every row for the rest of the position's life.
         notes.append(f"hold escaped ({status.loss_r:.2f}R down)")
 
-    if settings.enforce_time_stop:
+    if settings.enforce_time_stop and entry.strategy != "authoritative_swing":
         held_days = _trading_days_between(entry.opened_at, now)
         remaining = settings.time_stop_trading_days - held_days
         # Lower-bounded at 0 (M3, positions panel brief review): a lot
@@ -323,6 +325,11 @@ def build_position_views(
                 currency=position.currency,
                 qat_holding=True,
                 mark_observed_at=position.mark_observed_at,
+                strategy_label=(
+                    strategy_display_name(entry.strategy)
+                    if entry is not None and entry.strategy
+                    else None
+                ),
             )
         )
     return tuple(views)

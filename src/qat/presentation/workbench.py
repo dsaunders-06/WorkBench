@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from qat.config import RETIRED_STRATEGY_NAMES
 from qat.data.fundamentals import FundamentalSnapshot
 from qat.domain.backtester.costs import CostModel
 from qat.domain.backtester.monte_carlo import run_monte_carlo
@@ -48,6 +49,7 @@ from qat.domain.backtester.vectorized_engine import VectorizedBacktester
 from qat.domain.backtester.walk_forward import run_walk_forward
 from qat.domain.display_dates import format_display_date
 from qat.domain.events import RegimeEvent
+from qat.domain.strategies.swing import strategy_display_name
 from qat.presentation import theme
 from qat.presentation.advisory_account import gather as gather_account_facts
 from qat.presentation.advisory_inputs import build_advisory_context
@@ -109,7 +111,7 @@ class WorkbenchScreen(QWidget):
         controls = QHBoxLayout()
         self.strategy_picker = QComboBox()
         for strategy in runtime.available_strategies:
-            self.strategy_picker.addItem(strategy.name)
+            self.strategy_picker.addItem(strategy_display_name(strategy.name), strategy.name)
         self.symbol_picker = QComboBox()
         # Alphabetical (M76). See the note in ai_advisor: sorted at the dropdown,
         # never in `runtime.watchlist`, which the Risk Console indexes positionally.
@@ -120,6 +122,7 @@ class WorkbenchScreen(QWidget):
         self.deploy_button = QPushButton("Deploy to Paper")
         self.deploy_button.clicked.connect(self._on_deploy_clicked)
         self.deploy_button.setEnabled(False)
+        self.strategy_picker.currentIndexChanged.connect(self._strategy_selection_changed)
         controls.addWidget(QLabel("Strategy:"))
         controls.addWidget(self.strategy_picker)
         controls.addWidget(QLabel("Symbol:"))
@@ -343,7 +346,7 @@ class WorkbenchScreen(QWidget):
         self.wf_run_button.setEnabled(False)
         self.wf_headline.setText("Running...")
         try:
-            strategy_name = self.strategy_picker.currentText()
+            strategy_name = self.strategy_picker.currentData()
             strategy = next(
                 (s for s in self.runtime.available_strategies if s.name == strategy_name), None
             )
@@ -423,8 +426,16 @@ class WorkbenchScreen(QWidget):
     def _on_run_clicked(self) -> None:
         asyncio.ensure_future(self._run_backtest())
 
+    def _strategy_selection_changed(self) -> None:
+        if self.strategy_picker.currentData() in RETIRED_STRATEGY_NAMES:
+            self.deploy_button.setEnabled(False)
+            self.deploy_button.setText("Research only")
+
     def _on_deploy_clicked(self) -> None:
-        strategy_name = self.strategy_picker.currentText()
+        strategy_name = self.strategy_picker.currentData()
+        if strategy_name in RETIRED_STRATEGY_NAMES:
+            self._strategy_selection_changed()
+            return
         strategy = next(
             (s for s in self.runtime.available_strategies if s.name == strategy_name), None
         )
@@ -438,7 +449,7 @@ class WorkbenchScreen(QWidget):
         self.run_button.setEnabled(False)
         self.status_label.setText("")
         try:
-            strategy_name = self.strategy_picker.currentText()
+            strategy_name = self.strategy_picker.currentData()
             strategy = next(
                 (s for s in self.runtime.available_strategies if s.name == strategy_name), None
             )
@@ -484,14 +495,23 @@ class WorkbenchScreen(QWidget):
             # but it must be visible rather than silently doing nothing.
             try:
                 await self._render_ai_note(
-                    symbol, strategy.name, result, signal_series, fundamentals
+                    symbol,
+                    strategy_display_name(strategy.name),
+                    result,
+                    signal_series,
+                    fundamentals,
                 )
             except Exception as exc:  # noqa: BLE001 - surfaced to the user below
                 logger.exception("AI robustness note failed")
                 self.ai_note_label.setText(f"AI note unavailable - {exc}")
 
             self.deploy_button.setText("Deploy to Paper")
-            self.deploy_button.setEnabled(strategy not in self.runtime.strategy_engine.strategies)
+            self.deploy_button.setEnabled(
+                strategy.name not in RETIRED_STRATEGY_NAMES
+                and strategy not in self.runtime.strategy_engine.strategies
+                and self.strategy_picker.currentData() == strategy.name
+            )
+            self._strategy_selection_changed()
             if strategy in self.runtime.strategy_engine.strategies:
                 self.deploy_button.setText(f"Deployed: {strategy_name} ✓")
         except Exception as exc:  # noqa: BLE001 - surfaced to the user below
@@ -628,7 +648,7 @@ def _epoch_seconds(series: pd.Series) -> np.ndarray | None:
     index = series.index
     if not isinstance(index, pd.DatetimeIndex) or index.empty:
         return None
-    return index.astype("int64").to_numpy() // 1_000_000_000
+    return np.asarray(index.astype("int64").to_numpy() // 1_000_000_000)
 
 
 def _monte_carlo_caption(trade_count: int) -> str:

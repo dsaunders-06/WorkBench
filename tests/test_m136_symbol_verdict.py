@@ -30,7 +30,7 @@ async def test_both_screens_get_the_same_fetched_material(advisory_runtime):
         advisory_runtime, "BHP.AX", operator_question="is it cheap?"
     )
     workbench = await build_advisory_context(
-        advisory_runtime, "BHP.AX", candidate_signal={"strategy": "swing"}
+        advisory_runtime, "BHP.AX", candidate_signal={"strategy": "growth"}
     )
 
     for field in _FETCHED:
@@ -122,7 +122,7 @@ def build_verdict_for_test(runtime, symbol):
             return 0.72
 
     class _Strategy:
-        name = "swing"
+        name = "growth"
 
         def suitable_regimes(self):
             return set()
@@ -214,7 +214,7 @@ def test_the_headline_is_a_conditional_not_a_suggestion(advisory_runtime):
     mode `build_verdict_for_test`'s own docstring warns about, reproduced by
     a different test in this same file.
 
-    `execution_mode="auto"` and `autonomous_strategies="swing"` so every rail
+    `execution_mode="auto"` and `autonomous_strategies="growth"` so every rail
     the probe order meets actually passes - `runtime.settings`' own default is
     `execution_mode="recommend"`, whose block reason literally contains the
     word "execution mode is 'recommend'", which would trip the "recommend"
@@ -229,7 +229,7 @@ def test_the_headline_is_a_conditional_not_a_suggestion(advisory_runtime):
         _env_file=None,
         data_dir=advisory_runtime.settings.data_dir,
         execution_mode="auto",
-        autonomous_strategies="swing",
+        autonomous_strategies="growth",
     )
     verdict = build_verdict_for_test(advisory_runtime, "BHP.AX")
 

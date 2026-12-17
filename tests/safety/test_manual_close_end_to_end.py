@@ -207,7 +207,7 @@ def _wire(tmp_path, broker: _IbkrLikeBroker, *, execution_mode: str = "auto") ->
     settings = Settings(  # type: ignore[call-arg]
         _env_file=None,
         execution_mode=execution_mode,
-        autonomous_strategies="swing",
+        autonomous_strategies="growth",
         data_dir=str(tmp_path),
     )
     bus = EventBus()

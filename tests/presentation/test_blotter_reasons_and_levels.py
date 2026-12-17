@@ -137,7 +137,7 @@ def test_a_pending_order_also_shows_its_reason(qtbot, tmp_path):
 
     _show(screen, _order("o-3", status="pending_signoff"), "proposed by swing")
 
-    assert _cell(screen, "Reason") == "proposed by swing"
+    assert _cell(screen, "Reason") == "proposed by Legacy swing (research only)"
 
 
 @pytest.mark.parametrize("level", ["guided", "standard", "professional"])
@@ -150,7 +150,7 @@ def test_a_proposal_is_not_run_through_the_refusal_vocabulary(qtbot, tmp_path, l
 
     _show(screen, _order("o-4", status="pending_signoff"), "proposed by swing")
 
-    assert _cell(screen, "Reason") == "proposed by swing"
+    assert _cell(screen, "Reason") == "proposed by Legacy swing (research only)"
 
 
 def test_an_unclassified_refusal_is_not_labelled_unrecognised(qtbot, tmp_path):

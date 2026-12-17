@@ -49,6 +49,7 @@ from qat.domain.performance.scorecard import StrategyScorecard, build_all_scorec
 from qat.domain.performance.session_export import export_session
 from qat.domain.performance.summary import PerformanceSummary, build_summary
 from qat.domain.performance.trades import ClosedTrade
+from qat.domain.strategies.swing import strategy_display_name
 from qat.presentation import theme
 from qat.presentation.runtime import Runtime
 from qat.presentation.ui_level import UiLevel
@@ -143,26 +144,31 @@ def _verdict(card: StrategyScorecard) -> str:
     """
     stats = card.stats
     failing = card.failing
+    if card.status == "historical":
+        return (
+            f"<b>{card.display_name}</b>: historical results on "
+            f"{stats.trade_count} closed trade(s)."
+        )
     if stats.trade_count == 0:
-        return f"<b>{card.strategy}</b>: no closed trades yet - nothing to judge it on."
+        return f"<b>{card.display_name}</b>: no closed trades yet - nothing to judge it on."
     blocking = ", ".join(c.name for c in failing)
     if card.status == "promoted":
         return (
-            f"<b>{card.strategy}</b>: live, and clearing the promotion bar on "
+            f"<b>{card.display_name}</b>: live, and clearing the promotion bar on "
             f"{stats.trade_count} closed trade(s)."
         )
     if card.status == "promoted-below-bar":
         return (
-            f"<b>{card.strategy}</b>: live, but NOT clearing the bar - {blocking}. "
+            f"<b>{card.display_name}</b>: live, but NOT clearing the bar - {blocking}. "
             "It was promoted anyway, which the gate allows and records."
         )
     if card.status == "eligible":
         return (
-            f"<b>{card.strategy}</b>: clears the bar on {stats.trade_count} closed "
+            f"<b>{card.display_name}</b>: clears the bar on {stats.trade_count} closed "
             "trade(s), and is not live. Deploy it in the Strategy Workbench."
         )
     return (
-        f"<b>{card.strategy}</b>: not yet clearing the bar on {stats.trade_count} "
+        f"<b>{card.display_name}</b>: not yet clearing the bar on {stats.trade_count} "
         f"closed trade(s). Waiting on: {blocking}."
     )
 
@@ -445,7 +451,7 @@ class PerformanceScreen(QWidget):
             stats = card.stats
             blocking = "; ".join(c.name for c in card.failing) or "-"
             values = (
-                card.strategy,
+                card.display_name,
                 card.status,
                 str(stats.trade_count),
                 f"${stats.total_pnl:,.2f}",
@@ -478,7 +484,7 @@ class PerformanceScreen(QWidget):
                 f"{format_session_time(trade.closed_at, self.runtime.settings.market)}",
                 trade.symbol,
                 instruments.name_for(trade.symbol),
-                trade.strategy or "-",
+                strategy_display_name(trade.strategy) if trade.strategy else "-",
                 f"{trade.quantity:g}",
                 f"{trade.entry_price:.2f}",
                 f"{trade.exit_price:.2f}",

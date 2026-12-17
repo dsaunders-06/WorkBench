@@ -48,6 +48,7 @@ from qat.domain.macro_analysis.matrix import (
 )
 from qat.domain.macro_analysis.signal import MacroSignal, scaling_unit_for
 from qat.domain.regime import ALL_REGIMES, Regime
+from qat.domain.strategies.swing import strategy_display_name
 from qat.presentation import theme
 from qat.presentation.runtime import Runtime
 from qat.presentation.ui_level import UiLevel
@@ -542,14 +543,15 @@ class RegimeMonitorScreen(QWidget):
         details: list[str] = []
         for strategy in strategies:
             permitted = engine.is_eligible(strategy)
-            verdicts.append(f"{strategy.name}: {'PERMITTED' if permitted else 'NOT PERMITTED'}")
+            label = strategy_display_name(strategy.name)
+            verdicts.append(f"{label}: {'PERMITTED' if permitted else 'NOT PERMITTED'}")
             mass = engine.eligible_mass(strategy)
             suitable = " / ".join(sorted(r.value for r in strategy.suitable_regimes()))
             if mass is None:
-                details.append(f"{strategy.name}: no distribution yet; suits {suitable}")
+                details.append(f"{label}: no distribution yet; suits {suitable}")
             else:
                 details.append(
-                    f"{strategy.name}: {mass:.2f} of the distribution sits in {suitable} "
+                    f"{label}: {mass:.2f} of the distribution sits in {suitable} "
                     f"(threshold {engine.regime_eligibility_mass:.2f})"
                 )
         self.eligibility_label.setText("Strategies - " + "; ".join(verdicts))

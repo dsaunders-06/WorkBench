@@ -36,6 +36,7 @@ from qat.domain.performance.metrics import (
 from qat.domain.performance.scorecard import StrategyScorecard
 from qat.domain.performance.summary import PerformanceSummary, build_summary
 from qat.domain.performance.trades import ClosedTrade, EquityPoint, OpenLot
+from qat.domain.strategies.swing import strategy_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -132,9 +133,10 @@ class PerformanceReport:
                 f"${self.committed_today:,.2f} committed"
             )
             for pos in sorted(self.opened, key=lambda p: p.opened_at):
+                label = strategy_display_name(pos.strategy) if pos.strategy else "unattributed"
                 lines.append(
                     f"- {pos.symbol} x{pos.quantity:g} @ ${pos.entry_price:,.2f} "
-                    f"= ${pos.notional:,.2f} ({pos.strategy or 'unattributed'})"
+                    f"= ${pos.notional:,.2f} ({label})"
                 )
         else:
             lines.append("**Opened** none this period.")
@@ -212,7 +214,7 @@ class PerformanceReport:
         if self.by_strategy:
             lines.extend(["### By strategy", ""])
             for name, stats in sorted(self.by_strategy.items()):
-                lines.append(f"- **{name}** - {stats.summary_line()}")
+                lines.append(f"- **{strategy_display_name(name)}** - {stats.summary_line()}")
             lines.append("")
 
         # Ahead of the autonomy block, because it answers the larger question.

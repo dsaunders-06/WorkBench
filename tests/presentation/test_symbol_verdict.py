@@ -46,7 +46,7 @@ class _Engine:
 
 
 class _Strategy:
-    name = "swing"
+    name = "growth"
 
     def suitable_regimes(self):
         return set()
@@ -60,7 +60,7 @@ def _verdict(**overrides):
         strategies=[_Strategy()],
         strategy_engine=_Engine(),
         gate=AutonomyGate(
-            Settings(_env_file=None, execution_mode="auto", autonomous_strategies="swing"),
+            Settings(_env_file=None, execution_mode="auto", autonomous_strategies="growth"),
             KillSwitch(),
         ),
         account=AccountState(equity=1_000_000.0, cash=1_000_000.0, day_pnl_pct=0.0),
@@ -170,7 +170,7 @@ def test_one_entry_per_deployed_strategy():
         name = "breakout"
 
     verdict = _verdict(strategies=[_Strategy(), _Other()])
-    assert [rules.strategy for rules in verdict.per_strategy] == ["swing", "breakout"]
+    assert [rules.strategy for rules in verdict.per_strategy] == ["growth", "breakout"]
 
 
 def test_symbol_level_rails_are_not_repeated_per_strategy():

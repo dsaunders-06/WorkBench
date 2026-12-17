@@ -44,9 +44,9 @@ _ACCOUNT = AccountState(equity=1_000_000.0, cash=400_000.0, day_pnl_pct=0.0)
 # would make the planted sell test pass for entirely the wrong reason.
 _SETTINGS = Settings(
     _env_file=None,
-    deployed_strategies="swing",
+    deployed_strategies="growth",
     execution_mode="auto",
-    autonomous_strategies="swing",
+    autonomous_strategies="growth",
 )
 
 
@@ -65,7 +65,7 @@ def _buy(symbol: str = "BHP.AX") -> Order:
         side="buy",
         quantity=100.0,
         order_id="o-1",
-        strategy="swing",
+        strategy="growth",
         # The gate refuses anything not awaiting sign-off before it reaches any
         # other rail, so every order here must be pending_signoff or the tests
         # below pass or fail for a reason that has nothing to do with prices.

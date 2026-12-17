@@ -37,7 +37,7 @@ def _paper(**overrides: object) -> Settings:
         "ibkr_port": 4002,
         "market_data_source": "yfinance",
         "execution_mode": "auto",
-        "autonomous_strategies": "swing",
+        "autonomous_strategies": "growth",
     }
     fields.update(overrides)
     return Settings(**fields)

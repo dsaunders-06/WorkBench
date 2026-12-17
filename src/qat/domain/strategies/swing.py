@@ -1,6 +1,8 @@
 """Swing Trading: pullback-to-EMA20-then-reclaim in an EMA20>EMA50 uptrend,
 ATR-based stop/target proposed in signal metadata (paper §4.10).
 
+Retired from live deployment; retained for research and historical attribution.
+
 Suitable regimes: Sideways, Bull, Low-Vol, Recovery. The paper names Sideways
 alone, and this deliberately departs from it - see suitable_regimes below for
 the measurement that prompted it and the operator decision that authorised it.
@@ -16,6 +18,11 @@ from qat.data.features import compute_atr
 from qat.domain.events import SignalEvent
 from qat.domain.regime import Regime
 from qat.domain.strategies.base import FeatureSnapshot
+
+
+def strategy_display_name(name: str) -> str:
+    """Display the legacy strategy's status without changing its recorded key."""
+    return "Legacy swing (research only)" if name == "swing" else name
 
 
 class SwingStrategy:

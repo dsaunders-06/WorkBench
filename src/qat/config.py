@@ -15,6 +15,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from qat.paths import data_dir as default_data_dir
 from qat.paths import env_path
 
+RETIRED_STRATEGY_NAMES = frozenset({"swing"})
+
 _DEFAULT_FRED_SERIES = ("DGS3MO", "DGS10", "T10Y3M", "VIXCLS", "BAA10Y")
 
 

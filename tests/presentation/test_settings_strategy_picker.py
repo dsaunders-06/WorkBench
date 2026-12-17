@@ -28,14 +28,14 @@ def test_every_strategy_is_offered(qtbot):
         screen._strategy_model.item(row).text() for row in range(screen._strategy_model.rowCount())
     }
 
-    assert offered == {s.name for s in screen.runtime.available_strategies}
-    assert len(offered) == 15
+    assert offered == {s.name for s in screen.runtime.available_strategies if s.name != "swing"}
+    assert len(offered) == 14
 
 
 def test_the_configured_strategies_start_checked(qtbot):
-    screen = _screen(qtbot, autonomous_strategies="swing,value")
+    screen = _screen(qtbot, autonomous_strategies="growth,value")
 
-    assert sorted(screen.selected_strategies()) == ["swing", "value"]
+    assert sorted(screen.selected_strategies()) == ["growth", "value"]
 
 
 def test_nothing_is_checked_by_default(qtbot):
@@ -62,7 +62,7 @@ def test_save_writes_the_checked_strategies_as_a_comma_list(qtbot, monkeypatch):
         "qat.presentation.settings.env_file.update_env_file",
         lambda updates, path=None: captured.update(updates),
     )
-    screen = _screen(qtbot, autonomous_strategies="swing")
+    screen = _screen(qtbot, autonomous_strategies="growth")
     screen._strategy_model.item(0).setCheckState(Qt.CheckState.Checked)
 
     screen._on_save_clicked()
@@ -79,7 +79,7 @@ def test_unchecking_everything_writes_an_empty_value(qtbot, monkeypatch):
         "qat.presentation.settings.env_file.update_env_file",
         lambda updates, path=None: captured.update(updates),
     )
-    screen = _screen(qtbot, autonomous_strategies="swing,value")
+    screen = _screen(qtbot, autonomous_strategies="growth,value")
     for row in range(screen._strategy_model.rowCount()):
         screen._strategy_model.item(row).setCheckState(Qt.CheckState.Unchecked)
 
@@ -90,23 +90,23 @@ def test_unchecking_everything_writes_an_empty_value(qtbot, monkeypatch):
 
 def test_the_closed_dropdown_shows_what_is_actually_selected(qtbot):
     """The bug this pins: a closed non-editable combo always displays its
-    CURRENT item, so it read "trend_following" - the first entry - while swing
+    CURRENT item, so it read "trend_following" - the first entry - while growth
     was the one ticked. The saved state was right and the control asserted the
     opposite, which on an autonomy setting is the worst place to be vague."""
-    screen = _screen(qtbot, autonomous_strategies="swing")
+    screen = _screen(qtbot, autonomous_strategies="growth")
 
     shown = screen._strategy_display.text()
 
-    assert shown == "swing"
-    assert screen.selected_strategies() == ["swing"]
+    assert shown == "growth"
+    assert screen.selected_strategies() == ["growth"]
 
 
 def test_the_closed_dropdown_lists_every_selection(qtbot):
-    screen = _screen(qtbot, autonomous_strategies="swing,value")
+    screen = _screen(qtbot, autonomous_strategies="growth,value")
 
     shown = screen._strategy_display.text()
 
-    assert set(shown.split(", ")) == {"swing", "value"}
+    assert set(shown.split(", ")) == {"growth", "value"}
 
 
 def test_the_closed_dropdown_updates_when_a_box_is_ticked(qtbot):

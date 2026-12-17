@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from qat.config import RETIRED_STRATEGY_NAMES
 from qat.domain.events import KillSwitchEvent, MarketDataFeedEvent, RegimeHealthEvent
 from qat.presentation import theme
 from qat.presentation.ai_advisor import AiAdvisorScreen
@@ -249,7 +250,14 @@ class MainWindow(QMainWindow):
             return
 
         if settings.autonomy_enabled:
-            promoted = ", ".join(settings.autonomous_strategies_tuple) or "none promoted"
+            promoted = (
+                ", ".join(
+                    n
+                    for n in settings.autonomous_strategies_tuple
+                    if n not in RETIRED_STRATEGY_NAMES
+                )
+                or "none promoted"
+            )
             self.execution_banner.setText(
                 f"EXECUTION: AUTO-TRADE ACTIVE - orders self-sign ({promoted})"
             )

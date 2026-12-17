@@ -28,7 +28,7 @@ _SYMBOL = "BHP.AX"
 
 
 def _uptrend(days: int, last_day: datetime) -> pd.DataFrame:
-    """A clean EMA20 > EMA50 uptrend, ending the day before `last_day`.
+    """A clean uptrend, ending the day before `last_day`.
 
     Priced to finish near MockBroker's synthetic quote. The autonomy gate
     refuses an order whose price has drifted more than 3% from the price it was
@@ -36,7 +36,7 @@ def _uptrend(days: int, last_day: datetime) -> pd.DataFrame:
     stale. A series ending anywhere else fails on that rail rather than on the
     thing under test.
     """
-    closes = [60.0 + i * 0.32 for i in range(days)]
+    closes = [56.5 + i * 0.32 for i in range(days)]
     return pd.DataFrame(
         [
             {
@@ -58,8 +58,8 @@ def _runtime(data_dir: str) -> Runtime:
             _env_file=None,
             data_dir=data_dir,
             execution_mode="auto",
-            autonomous_strategies="swing",
-            deployed_strategies="swing",
+            autonomous_strategies="breakout",
+            deployed_strategies="breakout",
             market_data_source="synthetic",
             broker="mock",
             bar_interval_seconds=86_400.0,
@@ -72,7 +72,7 @@ def _runtime(data_dir: str) -> Runtime:
 async def test_a_configured_strategy_is_live_without_anyone_clicking_anything(tmp_path):
     runtime = _runtime(str(tmp_path))
 
-    assert [s.name for s in runtime.strategy_engine.strategies] == ["swing"]
+    assert [s.name for s in runtime.strategy_engine.strategies] == ["breakout"]
 
 
 @pytest.mark.asyncio
@@ -81,7 +81,7 @@ async def test_a_tick_becomes_a_signed_order_and_a_journal_entry(tmp_path):
 
     Two ticks, because that is what the live path needs: the bridge sizes from
     its own aggregator and refuses below two bars, so the first tick opens its
-    history and the second completes swing's pullback-and-reclaim.
+    history and the second completes a breakout with increased volume.
     """
     runtime = _runtime(str(tmp_path))
     # No warm start: this test supplies its own history, and the real one
@@ -113,8 +113,8 @@ async def test_a_tick_becomes_a_signed_order_and_a_journal_entry(tmp_path):
     bridge.bars.seed(_SYMBOL, history, now=today - timedelta(days=2))
 
     trend_close = float(history["close"].iloc[-1])
-    pullback = trend_close * 0.955  # dips below EMA20
-    reclaim = trend_close * 1.02  # and closes back above it
+    prior = trend_close  # establishes the last daily bar
+    breakout = trend_close * 1.06  # breaks the prior channel high
 
     await runtime.orchestrator.start_all()
     try:
@@ -127,12 +127,10 @@ async def test_a_tick_becomes_a_signed_order_and_a_journal_entry(tmp_path):
             )
         )
         await runtime.bus.publish(
-            MarketDataEvent(
-                symbol=_SYMBOL, price=pullback, volume=1e6, ts=today - timedelta(days=1)
-            )
+            MarketDataEvent(symbol=_SYMBOL, price=prior, volume=1e6, ts=today - timedelta(days=1))
         )
         await runtime.bus.publish(
-            MarketDataEvent(symbol=_SYMBOL, price=reclaim, volume=1e6, ts=today)
+            MarketDataEvent(symbol=_SYMBOL, price=breakout, volume=2e6, ts=today)
         )
     finally:
         await runtime.orchestrator.stop_all()
@@ -144,7 +142,7 @@ async def test_a_tick_becomes_a_signed_order_and_a_journal_entry(tmp_path):
 
     journal = tmp_path / "decision_journal.csv"
     assert journal.exists(), "the decision journal is still unwritten after a filled order"
-    assert "swing" in journal.read_text(encoding="utf-8")
+    assert "breakout" in journal.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
@@ -155,9 +153,9 @@ async def test_an_unknown_strategy_name_is_reported_not_ignored(caplog):
 
     with caplog.at_level(logging.ERROR, logger="qat.presentation.runtime"):
         runtime = Runtime.build_demo(
-            settings=Settings(_env_file=None, deployed_strategies="swng,swing")
+            settings=Settings(_env_file=None, deployed_strategies="swng,breakout")
         )
 
-    assert [s.name for s in runtime.strategy_engine.strategies] == ["swing"]
+    assert [s.name for s in runtime.strategy_engine.strategies] == ["breakout"]
     assert "swng" in caplog.text
     assert "do not exist" in caplog.text

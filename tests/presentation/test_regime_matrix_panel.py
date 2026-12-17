@@ -129,7 +129,7 @@ def _screen(qtbot, tmp_path, *, growth=None, poller=None, ai=None, series=_SERIE
             _env_file=None,
             data_dir=str(tmp_path),
             ui_level=UiLevel.PROFESSIONAL.label.lower(),
-            deployed_strategies="swing",
+            deployed_strategies="momentum",
             macro_growth_series=series,
         )
     )
@@ -337,7 +337,7 @@ def test_the_panel_is_hidden_for_a_beginner(qtbot, tmp_path) -> None:
             _env_file=None,
             data_dir=str(tmp_path),
             ui_level=UiLevel.GUIDED.label.lower(),
-            deployed_strategies="swing",
+            deployed_strategies="momentum",
         )
     )
     screen = RegimeMonitorScreen(runtime)
@@ -411,7 +411,7 @@ async def test_the_panel_reads_the_vix_series_the_operator_configured(qtbot, tmp
             _env_file=None,
             data_dir=str(tmp_path),
             ui_level=UiLevel.PROFESSIONAL.label.lower(),
-            deployed_strategies="swing",
+            deployed_strategies="momentum",
             macro_growth_series=_SERIES,
             regime_vix_series="^AXVI",
             bar_macro_series=("^AXVI",),
@@ -441,7 +441,7 @@ async def test_a_vix_series_nothing_publishes_reads_as_unmeasured(qtbot, tmp_pat
             _env_file=None,
             data_dir=str(tmp_path),
             ui_level=UiLevel.PROFESSIONAL.label.lower(),
-            deployed_strategies="swing",
+            deployed_strategies="momentum",
             macro_growth_series=_SERIES,
             regime_vix_series="^AXVI",
             bar_macro_series=("^AXVI",),
@@ -474,7 +474,7 @@ async def test_the_older_macro_panel_reads_the_same_configured_vix(qtbot, tmp_pa
         _env_file=None,
         data_dir=str(tmp_path),
         ui_level=UiLevel.PROFESSIONAL.label.lower(),
-        deployed_strategies="swing",
+        deployed_strategies="momentum",
         regime_vix_series="^AXVI",
         bar_macro_series=("^AXVI",),
         vix_shock_level=14.0,

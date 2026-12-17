@@ -231,7 +231,9 @@ class ReplaySession:
         self.executor = AutonomousExecutor(
             self.bus,
             self.oms,
-            AutonomyGate(settings, self.kill_switch, clock=self._simulated_now),
+            AutonomyGate(
+                settings, self.kill_switch, clock=self._simulated_now, research_broker=self.broker
+            ),
             self.journal,
             settings=settings,
             retry_interval_seconds=_INERT_RETRY_SECONDS,

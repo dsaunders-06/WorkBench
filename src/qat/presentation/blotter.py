@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 from qat.data.broker.adapter import Order
 from qat.domain.display_dates import format_display_date, format_session_time
 from qat.domain.evaluation import refusals
+from qat.domain.strategies.swing import strategy_display_name
 from qat.presentation import theme
 from qat.presentation.runtime import Runtime
 from qat.presentation.signoff import confirm_order_action
@@ -317,6 +318,11 @@ class BlotterScreen(QWidget):
                 stop = order.stop_price
                 risk = (price - stop) if (price and stop and stop < price) else None
                 reason_text, reason_detail = self._reason_cell(order)
+                legacy_proposal = f"proposed by {strategy_display_name('swing')}"
+                if reason_text == "proposed by swing":
+                    reason_text = legacy_proposal
+                if reason_detail == "proposed by swing":
+                    reason_detail = legacy_proposal
                 values = (
                     order.order_id,
                     order.symbol,
@@ -326,7 +332,7 @@ class BlotterScreen(QWidget):
                     f"{stop:,.2f}" if stop else "-",
                     f"{order.take_profit_price:,.2f}" if order.take_profit_price else "-",
                     f"{risk:,.2f}" if risk else "-",
-                    order.strategy or "-",
+                    strategy_display_name(order.strategy) if order.strategy else "-",
                     order.status,
                     reason_text,
                     f"{format_display_date(order.created_at)} "

@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 from datetime import tzinfo
 from typing import Protocol
 
+from qat.config import RETIRED_STRATEGY_NAMES
 from qat.data.bars import MultiSymbolAggregator
 from qat.data.broker.adapter import Position
 from qat.data.features import FeatureBuilder
@@ -31,6 +32,7 @@ from qat.domain.bus import EventBus
 from qat.domain.events import DataStaleEvent, MarketDataEvent, RegimeEvent, SignalEvent
 from qat.domain.regime import Regime
 from qat.domain.strategies.base import FeatureSnapshot, Strategy, SymbolContext
+from qat.domain.strategies.swing import strategy_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +138,9 @@ class StrategyEngine:
         indistinguishable from a session where every strategy ran and found no
         setup.
         """
+        if strategy.name in RETIRED_STRATEGY_NAMES:
+            logger.error("%s is retired from live deployment", strategy_display_name(strategy.name))
+            return
         if strategy in self.strategies:
             return
         self.strategies.append(strategy)

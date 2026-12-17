@@ -78,13 +78,13 @@ def _settings(**overrides) -> Settings:
     base = {
         "_env_file": None,
         "execution_mode": "auto",
-        "autonomous_strategies": "swing",
+        "autonomous_strategies": "growth",
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
 
 
-def _candidate(symbol: str = "BHP.AX", strategy: str | None = "swing") -> OrderCandidate:
+def _candidate(symbol: str = "BHP.AX", strategy: str | None = "growth") -> OrderCandidate:
     dates = pd.date_range("2024-01-01", periods=30)
     return OrderCandidate(
         symbol=symbol,
@@ -154,7 +154,7 @@ async def test_auto_mode_signs_off_a_qualifying_order(tmp_path):
     rows = journal.entries()
     assert len(rows) == 1
     assert rows[0]["outcome"] == "auto_signed"
-    assert rows[0]["strategy"] == "swing"
+    assert rows[0]["strategy"] == "growth"
 
 
 @pytest.mark.asyncio
