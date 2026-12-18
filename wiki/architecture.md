@@ -106,6 +106,8 @@ Before transmission QAT checks the selected stop against a fresh account-wide or
 
 By DS's decision of 18 December 2026, manual-order binding and approved GTC renewal may also proceed while halted under their own explicit approvals. Neither action clears the halt. These policies are pinned by `tests/safety/test_phase4_halt_policy_pins.py`.
 
+Phase 4 (P4-02, P4-03 and P4-05, 18 December 2026) makes the orphan sweep, corporate-action repricing and the exit release's broker cancellation refuse while halted. The chosen-stop cancellation, manual-order binding and approved GTC renewal remain permitted under DS's explicit approval rules. The normal connection requires a positive client ID (P4-04), preserving client 0 for the separately approved binding route. Regression coverage is in `tests/safety/test_phase4_code_changes.py`.
+
 A retained stop may move between `Submitted` and `PreSubmitted` at send time
 or between cancellations. Each check requires one live record for that
 permanent ID and identical order terms. The projected book must still contain

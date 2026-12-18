@@ -226,6 +226,16 @@ class Settings(BaseSettings):
     ibkr_host: str = "127.0.0.1"
     ibkr_port: int = 4002  # paper Gateway default; 7497 for paper TWS
     ibkr_client_id: int = 1
+
+    @model_validator(mode="after")
+    def _normal_ibkr_client_id_is_positive(self) -> Settings:
+        if self.ibkr_client_id <= 0:
+            raise ValueError(
+                "client 0 lets IBKR bind manual TWS orders without DS's scoped approval; "
+                "the approved binding route opens its own client-0 connection"
+            )
+        return self
+
     # A holding is managed only when this exact account and the qualified ASX
     # conId match. Empty refuses new exposure rather than guessing an account.
     ibkr_account_id: str = ""

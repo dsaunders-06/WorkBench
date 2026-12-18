@@ -443,6 +443,16 @@ class CorporateActionMonitor:
         resting = stops.get(action.symbol)
         if resting is None or action.adjusted_stop is None:
             return
+        switch = getattr(self.oms, "kill_switch", None)
+        if switch is not None and switch.tripped:
+            logger.warning(
+                "HALTED: %s would have its resting stop moved from %.2f to %.2f. "
+                "The adjustment was not placed because trading is halted.",
+                action.describe(),
+                action.current_stop or 0.0,
+                action.adjusted_stop,
+            )
+            return
         try:
             await broker.modify_order(  # type: ignore[attr-defined]
                 resting.order_id, stop_price=action.adjusted_stop

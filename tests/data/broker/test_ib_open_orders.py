@@ -434,7 +434,7 @@ async def test_client_zero_binds_once_and_verifies_every_order_bound_callback(un
     from qat.config import Settings
 
     adapter = IBAdapter.__new__(IBAdapter)
-    adapter.settings = Settings(_env_file=None, ibkr_client_id=0, ibkr_account_id="DUQ200898")
+    adapter.settings = Settings.model_copy(_settings(), update={"ibkr_client_id": 0})
     adapter.read_only = False
     raw = _trade(client_id=0, order_id=0, perm_id=22)
     raw.contract.conId = 123

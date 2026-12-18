@@ -303,6 +303,12 @@ def resolve_broker(
     return MockBroker(seed=1)
 
 
+def _wire_cancel_halt_guard(broker: object, kill_switch: KillSwitch) -> None:
+    setter = getattr(broker, "set_cancel_halt_guard", None)
+    if callable(setter):
+        setter(lambda: kill_switch.tripped)
+
+
 def resolve_macro_source(settings: Settings) -> MacroDataSource:
     """Use real FRED in normal sessions; seeded mock requires explicit demo.
 
@@ -558,6 +564,7 @@ class Runtime:
         # reconnection is exhausted and it has to reach the same bus the
         # application runs on. Built above, so it is available here.
         broker = broker or resolve_broker(settings, bus)
+        _wire_cancel_halt_guard(broker, kill_switch)
         # Built before the OMS because the OMS writes to it: every order
         # decision is journalled in every execution mode (M20), not only the
         # unattended ones.

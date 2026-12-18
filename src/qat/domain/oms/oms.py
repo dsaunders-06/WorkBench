@@ -4677,6 +4677,13 @@ class OMS:
                 continue
 
             for leg in divergence.legs:
+                if self.kill_switch.tripped:
+                    logger.error(
+                        "Orphan cancel refused for %s: trading is halted; legs %s",
+                        divergence.symbol,
+                        ", ".join(item.order_id for item in divergence.legs),
+                    )
+                    break
                 try:
                     await self.broker.cancel_order(leg.order_id)
                 except Exception as exc:  # noqa: BLE001 - one refusal must not stop the rest

@@ -234,6 +234,18 @@ class CancelNotResolvedError(Exception):
     """
 
 
+class CancelRefusedWhileHaltedError(Exception):
+    """A generic broker cancellation was stopped at the halt boundary."""
+
+    def __init__(self, order_id: str, sent_leg_ids: tuple[str, ...]) -> None:
+        self.order_id = order_id
+        self.sent_leg_ids = sent_leg_ids
+        super().__init__(
+            f"Cancel refused for order {order_id}: trading is halted; "
+            f"legs already sent: {sent_leg_ids}"
+        )
+
+
 class IBAdapter:
     name = "ib-adapter"
     requires_execution_history = True
@@ -280,6 +292,7 @@ class IBAdapter:
         self.bus = bus
         self.settings = settings
         self.read_only = read_only
+        self._cancel_halt_guard: Callable[[], bool] | None = None
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.initial_backoff_seconds = initial_backoff_seconds
         self.max_backoff_seconds = max_backoff_seconds
@@ -2252,6 +2265,14 @@ class IBAdapter:
                     ) from exc
             self.ib_client.cancelOrder(leg)
 
+    def set_cancel_halt_guard(self, guard: Callable[[], bool]) -> None:
+        self._cancel_halt_guard = guard
+
+    def _require_cancel_allowed(self, order_id: str, sent_leg_ids: list[str]) -> None:
+        guard = getattr(self, "_cancel_halt_guard", None)
+        if guard is not None and guard():
+            raise CancelRefusedWhileHaltedError(order_id, tuple(sent_leg_ids))
+
     async def cancel_order(self, order_id: str) -> Order:
         """Cancel the order, and everything attached to it, VERIFIED.
 
@@ -2282,8 +2303,11 @@ class IBAdapter:
                 f"the account short."
             )
 
+        sent_leg_ids: list[str] = []
         for leg in group:
+            self._require_cancel_allowed(order_id, sent_leg_ids)
             self.ib_client.cancelOrder(leg)  # type: ignore[arg-type]
+            sent_leg_ids.append(str(getattr(leg, "orderId", "?")))
 
         # Then confirm, where the client can tell us. `openTrades` is optional
         # on IBClientProtocol, so this degrades to the unverified path rather
@@ -2298,7 +2322,9 @@ class IBAdapter:
                     getattr(getattr(trade, "orderStatus", None), "status", "?"),
                 )
                 self._require_open_order_sync(session=session)
+                self._require_cancel_allowed(order_id, sent_leg_ids)
                 self.ib_client.cancelOrder(trade.order)
+                sent_leg_ids.append(str(getattr(trade.order, "orderId", "?")))
 
         # ⚠️ OPTIMISTIC - no broker confirmation yet, only that `cancelOrder`
         # was issued. See `_TERMINAL_ORDER_STATUSES`, which deliberately does
