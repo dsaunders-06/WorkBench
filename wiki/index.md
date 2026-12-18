@@ -37,3 +37,4 @@
 - 18 December 2026 — [Phase 4 code changes P4-02 to P4-05](../docs/reviews/phase4-code-437ae76.md)
 - 18 December 2026 — [Phase 4 P4-08 design check: rejected status on halting codes](../docs/reviews/phase4-p408-rejected-status-1f36631.md)
 - 18 December 2026 — [Phase 5 re-baseline of the simplification candidates](../docs/reviews/phase5-rebaseline-c4083fe.md)
+- 18 December 2026 — [Phase 5 scoping: making the methodology swing live (D2)](../docs/reviews/phase5-d2-scoping-28c1983.md)
