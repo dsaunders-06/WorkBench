@@ -134,6 +134,28 @@ async def test_the_stop_quantity_is_raised_to_cover_the_whole_holding(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_stop_quantity_change_warning_requires_broker_check(tmp_path, caplog):
+    monitor, _oms, _adapter = await _with_delivered_shares(tmp_path, broker=16.0, ratio=2.0)
+    caplog.clear()
+
+    with caplog.at_level("WARNING"):
+        await monitor.reconcile_observed({"MNST": 8.0})
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "protective stop" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    message = warnings[0]
+    assert "extended" not in message
+    assert "MNST" in message
+    assert "from 8 to 16 shares" in message
+    assert "not confirmed at the broker" in message
+    assert "check TWS" in message
+
+
+@pytest.mark.asyncio
 async def test_the_ledger_basis_correction_is_logged_and_not_applied(tmp_path, caplog):
     """The deliberate boundary. Zero observations of this path, so the record
     rewrite stays manual as the CVS and MNST corrections were."""

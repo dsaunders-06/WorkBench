@@ -3953,29 +3953,26 @@ class OMS:
         return self._orders.get(broker_order_id)
 
     def _close_out_own_order(self, raw: BrokerFill) -> None:
-        """Marks an order this app sent as filled once the broker completes it.
+        """Marks a transmitted own order filled when its execution quantity
+        reaches the ordered quantity.
 
-        ⚠️ NOBODY DID THIS FOR A REAL BROKER. `MockBroker` and
-        `SimulatedBroker` fill synchronously and write `status = "filled"`
-        themselves, so every test in this suite passed against a broker that
-        closed its own orders out. `IBAdapter` writes "transmitted",
-        "cancelled" and "rejected" and never "filled": `from_ib_trade` can map
-        it, but it is only ever called at placement, when the trade is still
-        PreSubmitted.
+        `MockBroker` and `SimulatedBroker` fill synchronously and write
+        `status = "filled"` themselves, which historically hid this gap in
+        tests. IBKR's placement translation (`from_ib_trade`) can also map a
+        Filled status; this helper handles subsequent execution evidence for
+        orders still marked transmitted.
 
         Measured live on 4 September: TWE.AX and TAH.AX were filled by IBKR and
         still read `transmitted` forty-five minutes later, with the autonomy
         loop re-asking about each once a minute and the resting-order rail
         quarantining both symbols.
 
-        ⚠️ Quantity, not merely arrival. A partial fill leaves the order
-        transmitted, because it genuinely is still working and every rail that
-        asks what is in flight needs that to stay true.
+        ⚠️ Quantity, not merely arrival. A partial fill leaves a transmitted
+        order transmitted, below this helper's completion threshold.
 
-        ⚠️ Only from "transmitted". A late fill notice must not rewrite the
-        outcome of an order this app cancelled or the broker rejected - the
-        same reasoning `_TERMINAL_ORDER_STATUSES` applies to a late 202 against
-        an order that already filled.
+        ⚠️ Only from "transmitted". This method leaves cancelled and rejected
+        order objects unchanged. A later confirmed execution can still be
+        accounted for while the order object's status remains rejected.
         """
         order = self._order_the_broker_calls(raw.order_id)
         if order is None or order.side != raw.side:
@@ -3995,27 +3992,25 @@ class OMS:
         )
 
     async def _correct_announced_price(self, raw: BrokerFill) -> None:
-        """Announces what an order this app sent actually filled at (M70/M71).
+        """Legacy M70/M71 announced-price correction, with no production caller.
 
-        `_announce_fill` publishes at "transmitted" as well as at "filled", and
-        at transmit there is no fill price - so what went out was the price the
-        order was SIZED against. The prior broker acknowledged asynchronously, so that is
-        the normal case rather than the exceptional one: 8 of the 10 positions
-        held on 8 August recorded a price the account never paid, AMD by 141
-        bps.
+        Historically, `_announce_fill` published at "transmitted" as well as at
+        "filled". At transmit there was no fill price, so what went out was the
+        price the order was SIZED against. The prior broker acknowledged
+        asynchronously: 8 of the 10 positions held on 8 August recorded a
+        price the account never paid, AMD by 141 bps.
 
         One derivation of "what the broker really did versus what we
         announced", applied to both sides. A buy correction rebases an OPEN
         LOT, still in memory - `reconcile_entry_prices` also heals that at the
-        next startup, so a position opened and closed inside one session is the
-        only gap this closes for a buy. A sell CLOSES the position: there is no
-        open lot left and no next-startup healing path, because the
-        `ClosedTrade` is already written to `closed_trades.csv` by the time the
-        true fill arrives. `TradeLedger._on_exit_price_corrected` amends that
-        row in place.
+        next startup. Historically a position opened and closed inside one
+        session was the gap this covered for a buy. For the legacy sell
+        correction there is no open lot left or next-startup healing path,
+        because the `ClosedTrade` was already written to `closed_trades.csv`.
+        `TradeLedger._on_exit_price_corrected` amends that row in place.
 
-        Nothing here touches a quantity. The fill was counted at sign-off, and
-        counting it again is the M46 discrepancy that halted 4 August.
+        Nothing here touches a quantity. Current execution accounting is done
+        from confirmed executions.
         """
         if self.bus is None or raw.price <= 0:
             return

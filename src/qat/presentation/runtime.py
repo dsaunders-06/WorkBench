@@ -1,7 +1,8 @@
-"""Constructs the full engine graph for a live/demo run (spec §M9/M10): wires
-MarketDataFeed -> FeatureEngine -> StrategyEngine -> SignalToOrderBridge ->
-OMS, plus RegimeEngine and AIAdvisoryService, all sharing one EventBus -
-with the same synthetic/mock defaults used throughout testing
+"""Constructs the full engine graph for a live/demo run (spec §M9/M10).
+FeatureEngine and StrategyEngine consume MarketDataFeed events independently;
+no production subscriber consumes FeatureEvent. StrategyEngine feeds
+SignalToOrderBridge -> OMS, alongside RegimeEngine and AIAdvisoryService,
+all sharing one EventBus with the same synthetic/mock defaults used throughout testing
 (SyntheticMarketDataSource, MockBroker, MockFundamentalsSource).
 Consistent with every prior milestone's "no real credentials here" stance.
 
@@ -213,9 +214,10 @@ class BrokerConnection:
     has no connect step and passes through as a no-op.
 
     **Registered FIRST**, so the socket is up before any engine that might place
-    an order - and therefore stopped LAST, because `Orchestrator.stop_all`
-    reverses the order. A broker disconnected while the bridge is still running
-    would turn every order into an error rather than a refusal.
+    an order. `Orchestrator.stop_all` reverses the order and would stop this
+    connection last, but the app's shutdown does not call it (open as Phase 5
+    P5-03). A broker disconnected while the bridge is still running would turn
+    every order into an error rather than a refusal.
     """
 
     name = "broker-connection"
@@ -921,10 +923,11 @@ class Runtime:
         for engine in (
             # Before everything, because it opens the socket the account
             # pollers, the reconciliation monitor and the OMS all speak
-            # through - and because `stop_all` reverses this order, which
-            # makes the broker the LAST thing disconnected. Torn down while
-            # the bridge still runs, every order becomes an error rather than
-            # a refusal. A no-op for adapters with no connect step.
+            # through. If called, `stop_all` reverses this order and disconnects
+            # the broker LAST. App shutdown does not call it today (open as
+            # Phase 5 P5-03). Torn down while the bridge still runs, every order
+            # becomes an error rather than a refusal. A no-op for adapters
+            # with no connect step.
             BrokerConnection(broker),
             # Then: the orchestrator starts engines in order, and every buffer
             # must be seeded before the feed delivers a tick into it.

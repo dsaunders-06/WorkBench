@@ -1005,14 +1005,13 @@ class IBAdapter:
     async def recent_fills(
         self, since: datetime, symbols: list[str] | None = None, *, require_valid: bool = False
     ) -> list[BrokerFill]:
-        """Executions IBKR performed that this app did not transmit (M34/M48).
+        """Executions IBKR performed, including this app's own orders (M34/M48).
 
-        A protective stop or target filling closes a position with no order
-        leaving this process, so nothing publishes `OrderFilledEvent`. Without
-        this, `absorb_broker_fills` returns immediately: the ledger never
-        records the closed trade, reconciliation reads the changed quantity as
-        a discrepancy and trips the kill-switch on a stop doing its job, and
-        `_correct_announced_price` (M70/M71) never runs at all.
+        A protective stop or target can fill without a new order leaving this
+        process. Without execution receipts, `absorb_broker_fills` cannot record
+        that closed trade, and reconciliation can interpret the changed quantity
+        as a discrepancy and trip the kill-switch on a stop doing its job.
+        Current receipt absorption also accounts for the app's own executions.
 
         **`reqExecutions`, not `IB.fills()`.** `IB.fills()` is documented "all
         fills from this session", so it cannot see a fill that happened while
@@ -2569,10 +2568,10 @@ class IBAdapter:
         inside the library's own loop rather than anywhere this app could
         observe it, exactly what swallowed Error 383 on 3 September.
 
-        Marks the order rejected for BOTH `ErrorAction.REJECT` and
-        `ErrorAction.HALT` - a halting error is still, first, a rejection;
-        the order will not fill either way. Only whether trading continues
-        differs.
+        Marks the app's order rejected for BOTH `ErrorAction.REJECT` and
+        `ErrorAction.HALT`. HALT also stops trading but does not establish a
+        terminal broker outcome: a later confirmed execution can still arrive
+        and be accounted for.
 
         ⚠️ `ErrorAction.WARN` changes NOTHING about the order, and returns
         before either the status write or the HALT check (Task 5 review,
@@ -2581,13 +2580,11 @@ class IBAdapter:
         for - writing "rejected" onto an order that can still fill is the
         exact defect this branch exists to avoid.
 
-        Publishes `OrderRejectedEvent` for both REJECT and HALT (never WARN,
-        which returns above before reaching here) so the OMS can reverse the
-        optimistic booking sign-off made - see that event's own docstring for
-        why it carries BOTH the booked and the executed quantity rather than
-        just telling the OMS "this order is done". WARN must never feed it:
-        reversing the booking of an order that is still live would be wrong
-        in the other direction.
+        Publishes `OrderRejectedEvent` for resolved non-protective orders on
+        REJECT and HALT (never WARN, which leaves the order live). The OMS
+        uses the event for status and reason notification. It reads neither
+        quantity field and reverses no booking; confirmed executions are
+        authoritative.
         """
         # Narrowed with isinstance rather than coerced with int(). The
         # parameters are typed `object` because eventkit hands this whatever

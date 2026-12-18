@@ -248,42 +248,36 @@ class BrokerOrderIdResolvedEvent(Event):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OrderRejectedEvent(Event):
-    """A broker rejection proved an order will never fill (3 September 2026).
+    """Reports an app-order rejection status and reason.
 
-    Sign-off books the ORDERED size optimistically, before anything has
-    executed, and lets broker reconciliation catch any divergence later -
-    right for a transmit that stays live. But `IBAdapter._on_ib_error` can
-    also learn, from IBKR itself, that an order is already dead: Error 383
-    (a precautionary size limit) staged a 790-share BHP.AX order that was
-    never transmitted to the exchange, sign-off had booked all 790, and
-    nothing reversed it. `tracked=790 broker=0` tripped the kill switch every
-    five minutes for two hours, and the phantom counted toward the position
-    cap, refusing a real entry against a book of nine.
+    A HALT code does not establish a terminal broker outcome; later confirmed
+    executions can still be accounted for. Sign-off no longer books the
+    ordered size at transmission. Historically, Error 383 (a precautionary
+    size limit) staged a 790-share BHP.AX order that was never transmitted to
+    the exchange, sign-off had booked all 790, and nothing reversed it.
+    `tracked=790 broker=0` tripped the kill switch every five minutes for two
+    hours, and the phantom counted toward the position cap, refusing a real
+    entry against a book of nine.
 
-    Published from `_on_ib_error` for both `ErrorAction.REJECT` and
-    `ErrorAction.HALT` - never `WARN`, which means ib_async's own wrapper.py
-    is keeping the order LIVE at the broker, and reversing anything would be
-    wrong in the other direction. Same precedent as `KillSwitchEvent`: the
-    adapter publishes and must not import the OMS, which subscribes instead.
+    Published from `_on_ib_error` for resolved non-protective orders on both
+    `ErrorAction.REJECT` and `ErrorAction.HALT` - never `WARN`, which means
+    ib_async's own wrapper.py is keeping the order LIVE at the broker. Same
+    precedent as `KillSwitchEvent`: the adapter publishes and must not import
+    the OMS, which subscribes instead. The OMS uses status and reason and
+    reads neither quantity field; confirmed executions remain accounted.
     """
 
     order_id: str
     symbol: str
     side: str
-    """⚠️ "buy" or "sell". REQUIRED, because `_filled_quantities` is SIGNED -
-    sign-off books `-quantity` for a sell (oms.py, `signed_qty`) while
-    `Order.quantity` below is unsigned. Without this the reversal subtracts
-    from a short and DOUBLES it, which is the phantom this event exists to
-    remove, in the other direction. Found by review on 4 September; every
-    test until then had used a buy."""
+    """Order side, "buy" or "sell". The published quantities are unsigned."""
     booked_quantity: float
-    """What sign-off booked at transmit time: the ORDERED size, not what
-    actually executed. Unsigned - `side` carries the direction."""
+    """The ordered size (`Order.quantity`), unsigned. Published but unread
+    by the OMS; transmission does not book this quantity."""
     executed_quantity: float | None
     """`Order.filled_quantity` at the moment of rejection. `None` means this
-    adapter does not report executed quantity - a different claim from zero -
-    so the OMS must not reverse on a guess: leaving the booking in place is
-    what let reconciliation catch 3 September in four minutes."""
+    adapter does not report executed quantity - a different claim from zero.
+    Published but unread by the OMS, which accounts for confirmed executions."""
     reason: str
 
 

@@ -229,9 +229,11 @@ class CorporateActionMonitor:
         derived from the announcement's arithmetic rather than from something
         watched, which is why the ledger correction is stated and not applied.
 
-        What it does do is protect the whole holding. Eight shares of protection
-        against sixteen held leaves half the position naked, and that is a
-        certainty rather than an inference.
+        It requests a stop quantity change to cover the whole holding. IBKR's
+        adapter updates the app's own order object but sends no quantity-only
+        amendment, so the broker's stop may still cover only the old count.
+        Eight shares of protection against sixteen held leaves half the position
+        unprotected.
 
         A quantity change the ratio does NOT explain is left alone, so
         reconciliation halts on it exactly as it should. Declaring it explained
@@ -325,7 +327,10 @@ class CorporateActionMonitor:
             )
             return
         logger.warning(
-            "%s protective stop extended from %g to %g shares to cover the delivered count.",
+            "QAT requested a quantity change for %s protective stop from %g to %g shares. "
+            "The change is not confirmed at the broker because the IBKR adapter sends no "
+            "quantity-only amendment. The broker's stop may still cover only the old count. "
+            "A human must check TWS.",
             symbol,
             resting.quantity,
             quantity,
