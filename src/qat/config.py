@@ -214,8 +214,6 @@ class Settings(BaseSettings):
     ui_level: Literal["guided", "standard", "professional"] = "standard"
 
     # --- Storage ---------------------------------------------------------
-    storage_backend: Literal["sqlite", "timescale"] = "sqlite"
-    database_url: str = "sqlite:///./qat.db"
 
     # --- Broker ------------------------------------------------------------
     # mock = in-process simulator (default, no credentials needed)

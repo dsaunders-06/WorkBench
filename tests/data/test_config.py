@@ -10,7 +10,6 @@ def test_defaults_are_safe():
     settings = Settings(_env_file=None)
     assert settings.trading_mode == "paper"
     assert settings.is_live is False
-    assert settings.storage_backend == "sqlite"
 
 
 def test_unset_market_defaults_to_asx(monkeypatch):

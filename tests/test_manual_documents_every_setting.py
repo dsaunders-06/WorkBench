@@ -51,8 +51,6 @@ _NOT_IN_THE_MANUAL = {
     "behaviour rather than by window length.",
     "data_dir": "Where the files live. The storage-location section documents the path "
     "itself, which is what an operator needs.",
-    "database_url": "Deployment plumbing for the non-default storage backend, which no "
-    "trading path reads - the ledger and the journal are CSV files on disk.",
     "equity_poll_seconds": "How often equity is sampled. The curve and the drawdown rail "
     "read whatever it produces, so the cadence is a resolution choice, not a rule.",
     "fred_series": "Which macro series are fetched. Changing the set changes the regime "
@@ -73,8 +71,6 @@ _NOT_IN_THE_MANUAL = {
     "broker. The comparison is documented; its frequency is not a control.",
     "session_poll_seconds": "How often market hours are re-checked. The session rules are "
     "documented; how often they are consulted is not an operator decision.",
-    "storage_backend": "sqlite or timescale. A deployment choice with no trading effect - "
-    "the trading record is CSV on disk either way.",
     "watchlist_curated_asx": "The curated list itself, which the universe section describes "
     "by how it is built rather than by enumerating it.",
     "watchlist_min_avg_volume": "Inside the universe filter. The manual documents that thin "

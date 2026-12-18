@@ -46,15 +46,8 @@ executable" below to produce a standalone `.exe`.
    pip install -e ".[dev]"
    ```
 
-2. **Storage.** SQLite is used by default (`QAT_STORAGE_BACKEND=sqlite`,
-   zero setup). To use TimescaleDB instead:
-
-   ```bash
-   docker-compose up -d timescaledb
-   ```
-
-   then set `QAT_STORAGE_BACKEND=timescale` and `QAT_DATABASE_URL` in `.env`
-   (see `.env.example`).
+2. **Storage.** QAT needs no database. Its trading records are files in its data
+   folder.
 
 3. **Secrets** (IBKR credentials, Anthropic API key) are read from the
    OS keyring via `qat.security`, never from plaintext config or logs. The

@@ -7,8 +7,8 @@ into a forty-five-second fill:
     10:30:15           Broker reconciliation mismatch: JHX.AX tracked=1097 broker=378
     10:30:15           KILL-SWITCH TRIPPED
 
-`oms.py:861` books `filled.quantity` - the ORDER'S SIZE, not what executed - so
-the app counts the whole order the instant the broker accepts it.
+Current reconciliation compares confirmed executions with broker positions;
+acceptance does not book the ordered size.
 
 The number that explains the gap was already in hand, in the same scan cycle and
 the same second:
@@ -75,77 +75,6 @@ def _oms(broker: _Broker) -> tuple[OMS, KillSwitch]:
     settings = Settings(_env_file=None)
     engine = RiskEngine(bus, switch, settings=settings)
     return OMS(broker, engine, switch, max_order_pct_of_cash=1.0, bus=bus), switch
-
-
-@pytest.mark.asyncio
-async def test_a_working_buy_reports_its_remainder() -> None:
-    oms, _ = _oms(_Broker(open_orders=[_resting("JHX.AX", "buy", 719.0)]))
-
-    assert await oms._in_flight_buy_remainders() == {"JHX.AX": 719.0}
-
-
-@pytest.mark.asyncio
-async def test_resting_protective_sells_report_NOTHING() -> None:
-    """⚠️ PLANTED, and this is the trap the whole design exists to avoid.
-
-    The twenty resting protective legs are WORKING SELL orders whose remaining
-    is the full position - BOQ's is 13,586. But a protective stop RETURNS EARLY
-    at sign-off and never touches `_filled_quantities`: the `return filled` sits
-    two lines above `signed_qty`. Subtracting these would invent a 13,586-share
-    tolerance on a symbol with no divergence at all.
-    """
-    oms, _ = _oms(
-        _Broker(
-            open_orders=[
-                _resting("BOQ.AX", "sell", 13586.0, order_type="stop"),
-                _resting("BOQ.AX", "sell", 13586.0, order_type="limit"),
-            ]
-        )
-    )
-
-    assert await oms._in_flight_buy_remainders() == {}
-
-
-@pytest.mark.asyncio
-async def test_buys_and_sells_together_report_only_the_buys() -> None:
-    oms, _ = _oms(
-        _Broker(
-            open_orders=[
-                _resting("JHX.AX", "buy", 719.0),
-                _resting("JHX.AX", "sell", 1097.0, order_type="stop"),
-            ]
-        )
-    )
-
-    assert await oms._in_flight_buy_remainders() == {"JHX.AX": 719.0}
-
-
-@pytest.mark.asyncio
-async def test_a_broker_that_raises_reports_nothing_rather_than_guessing() -> None:
-    """No evidence means NO TOLERANCE, which trips. A rail that loses its
-    evidence must get stricter, never laxer."""
-    oms, _ = _oms(_Broker(raises=True))
-
-    assert await oms._in_flight_buy_remainders() == {}
-
-
-@pytest.mark.asyncio
-async def test_an_adapter_without_open_orders_reports_nothing() -> None:
-    class _NoOpenOrders(MockBroker):
-        open_orders = None  # type: ignore[assignment]
-
-    bus = EventBus()
-    switch = KillSwitch()
-    settings = Settings(_env_file=None)
-    oms = OMS(
-        _NoOpenOrders(seed=1),
-        RiskEngine(bus, switch, settings=settings),
-        switch,
-        max_order_pct_of_cash=1.0,
-        bus=bus,
-    )
-
-    assert await oms._in_flight_buy_remainders() == {}
 
 
 def _flat_returns(n: int = 30) -> pd.Series:
