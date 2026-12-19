@@ -48,6 +48,8 @@ _RULES: tuple[tuple[str, str], ...] = (
     # session's log should be read (M57c). A log that simply stops is
     # otherwise identical to a quiet session, which is where M56a hid.
     ("ended WITHOUT reaching its shutdown", "LOSTRUN"),
+    ("STARTUP FAILED", "STARTFAIL"),
+    ("stopped ABNORMALLY", "STOPPED"),
     ("shutdown reached normally", "STOPPED"),
     # Above the generic rule, because it is the line that explains the one
     # below it. Without this the watcher printed "Trading session started - US

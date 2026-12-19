@@ -6,12 +6,10 @@ crash hid in: it wrote its stamp, two restore lines, and then stopped - a
 signature indistinguishable from the quiet session a full book is supposed to
 produce, and one an operator had been primed to expect.
 
-The mechanism is a file that exists only while the process is running. Startup
-claims it, shutdown releases it, and a marker still present at the next startup
-means the previous run never reached its shutdown path. It cannot distinguish a
-crash from a power cut, and does not try to - the useful statement is "the last
-run did not stop cleanly", and that is a statement the log could not make at
-all.
+Startup claims a file that normal shutdown releases. A retained marker signals
+an unclean end to the previous run. A recorded outcome can identify a known
+startup or runtime failure. An unclassified marker cannot distinguish a crash
+from a power cut, but still tells the operator the last run did not stop cleanly.
 
 Every operation here degrades to silence rather than raising. Losing this costs
 the ability to tell those two apart; failing loudly would cost the session.
@@ -59,6 +57,34 @@ class RunMarker:
             logger.debug("Could not write the run marker at %s", self.path, exc_info=True)
         return previous
 
+    def record_outcome(self, outcome: str, detail: str) -> None:
+        """Atomically add a known failure outcome to this run's existing marker."""
+        temporary = self.path.with_name(f"{self.path.name}.tmp-{os.getpid()}")
+        try:
+            current = self._read()
+            if (
+                not current
+                or current.get("pid") != str(os.getpid())
+                or not current.get("started_at")
+            ):
+                return
+            current.update(
+                outcome=outcome,
+                detail=detail,
+                recorded_at=datetime.now(UTC).isoformat(),
+            )
+            with temporary.open("w", encoding="utf-8") as handle:
+                json.dump(current, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+        except OSError:
+            logger.debug("Could not record the run outcome at %s", self.path, exc_info=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove temporary run marker %s", temporary, exc_info=True)
+
     def release(self) -> None:
         """Records that this run stopped on purpose."""
         try:
@@ -91,11 +117,27 @@ def describe_previous_run(previous: dict[str, str] | None) -> str | None:
         if pid:
             detail += f" as pid {pid}"
         detail += "."
-    return (
-        "The previous run ended WITHOUT reaching its shutdown - it crashed, was killed, or the "
-        "machine stopped." + detail + " Anything the log shows for that session ends where the "
-        "process did, not where the session did."
+    outcome = previous.get("outcome")
+    if outcome == "startup_failed":
+        message = (
+            "The previous run ended WITHOUT reaching its shutdown: its STARTUP FAILED "
+            f"({previous.get('detail', '')})."
+        )
+    elif outcome == "runtime_error":
+        message = (
+            "The previous run ended WITHOUT reaching its shutdown: it stopped ABNORMALLY "
+            f"({previous.get('detail', '')})."
+        )
+    else:
+        message = (
+            "The previous run ended WITHOUT reaching its shutdown - it crashed, was killed, or the "
+            "machine stopped."
+        )
+    ending = (
+        " Anything the log shows for that session ends where the process did, "
+        "not where the session did."
     )
+    return message + detail + ending
 
 
 __all__ = ["MARKER_FILENAME", "RunMarker", "describe_previous_run"]

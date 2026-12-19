@@ -95,3 +95,101 @@ def test_the_marker_round_trips_as_json(tmp_path):
     written = json.loads((tmp_path / MARKER_FILENAME).read_text(encoding="utf-8"))
 
     assert set(written) == {"pid", "started_at"}
+
+
+def test_record_outcome_preserves_claim_and_adds_utc_time(tmp_path):
+    from datetime import UTC, datetime
+
+    marker = RunMarker(tmp_path)
+    marker.claim()
+    original = json.loads(marker.path.read_text(encoding="utf-8"))
+
+    marker.record_outcome("startup_failed", "engine broker-connection - connection refused")
+
+    written = json.loads(marker.path.read_text(encoding="utf-8"))
+    assert written["pid"] == original["pid"]
+    assert written["started_at"] == original["started_at"]
+    assert written["outcome"] == "startup_failed"
+    assert written["detail"] == "engine broker-connection - connection refused"
+    recorded = datetime.fromisoformat(written["recorded_at"])
+    assert recorded.utcoffset() == UTC.utcoffset(None)
+    assert recorded >= datetime.fromisoformat(original["started_at"])
+    assert set(written) == {"pid", "started_at", "outcome", "detail", "recorded_at"}
+
+
+def test_record_outcome_degrades_to_silence_if_temporary_file_is_unwritable(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    marker = RunMarker(tmp_path)
+    marker.claim()
+    original = marker.path.read_bytes()
+    real_open = Path.open
+
+    def blocked_open(path, *args, **kwargs):
+        if path.parent == tmp_path and path != marker.path:
+            raise PermissionError("unwritable temporary file")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", blocked_open)
+
+    marker.record_outcome("runtime_error", "loop failed")
+
+    assert marker.path.read_bytes() == original
+
+
+def test_record_outcome_leaves_claim_unchanged_if_atomic_replace_fails(tmp_path, monkeypatch):
+    from qat import run_marker
+
+    marker = RunMarker(tmp_path)
+    marker.claim()
+    original = marker.path.read_bytes()
+
+    def blocked_replace(*args, **kwargs):
+        raise PermissionError("cannot replace marker")
+
+    monkeypatch.setattr(run_marker.os, "replace", blocked_replace)
+    marker.record_outcome("startup_failed", "connection refused")
+
+    assert marker.path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [marker.path]
+
+
+def test_previous_startup_failure_warning_has_outcome_and_start_details():
+    previous = {
+        "pid": "1234",
+        "started_at": "2026-08-07T12:44:02+00:00",
+        "outcome": "startup_failed",
+        "detail": "engine broker-connection - connection refused",
+    }
+
+    text = describe_previous_run(previous)
+
+    assert text is not None
+    assert text.startswith(
+        "The previous run ended WITHOUT reaching its shutdown: its STARTUP FAILED "
+        "(engine broker-connection - connection refused)."
+    )
+    assert "It started at 2026-08-07T12:44:02+00:00 as pid 1234." in text
+    assert describe_previous_run({}) == (
+        "The previous run ended WITHOUT reaching its shutdown - it crashed, was killed, or the "
+        "machine stopped. Anything the log shows for that session ends where the "
+        "process did, not where the session did."
+    )
+
+
+def test_previous_runtime_error_warning_has_outcome_and_start_details():
+    previous = {
+        "pid": "1234",
+        "started_at": "2026-08-07T12:44:02+00:00",
+        "outcome": "runtime_error",
+        "detail": "loop failed",
+    }
+
+    text = describe_previous_run(previous)
+
+    assert text is not None
+    assert text.startswith(
+        "The previous run ended WITHOUT reaching its shutdown: it stopped ABNORMALLY "
+        "(loop failed)."
+    )
+    assert "It started at 2026-08-07T12:44:02+00:00 as pid 1234." in text

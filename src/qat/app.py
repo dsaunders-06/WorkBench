@@ -90,34 +90,53 @@ def _run_application(app: QApplication, loop: qasync.QEventLoop) -> None:
     if lost_run:
         logger.warning("%s", lost_run)
 
-    runtime = Runtime.build_demo(settings=settings, explicit_demo=False)
-
-    window = MainWindow(runtime)
-    window.show()
-
-    # Asked once, and deliberately AFTER the engines are running (M58a).
-    #
-    # This is a modal dialog, so wherever it is shown it blocks. Ahead of
-    # `start_all` it would block with no feed, no reconciliation and no
-    # protection re-arm - an operator who launched and walked away would leave
-    # a book unprotected behind a question about text density. Scheduled on the
-    # Qt loop instead, it appears once the runtime is up.
-    #
-    # Nothing is lost by waiting: the level takes effect at the next restart,
-    # like every setting, so asking earlier would not have changed this run
-    # anyway. On every launch after the first it returns immediately, because
-    # the condition is whether the setting has ever been WRITTEN.
-    QTimer.singleShot(0, lambda: prompt_for_detail_level_if_never_chosen(window))
-
+    runtime: Runtime | None = None
+    stage: str | None = "runtime build"
     try:
+        runtime = Runtime.build_demo(settings=settings, explicit_demo=False)
+
+        stage = "window"
+        window = MainWindow(runtime)
+        window.show()
+
         with loop:
+            stage = "engine"
             loop.run_until_complete(runtime.orchestrator.start_all())
+            stage = None
+
+            # Schedule this modal prompt only once startup has succeeded.
+            # The level takes effect at the next restart (M58a).
+            QTimer.singleShot(0, lambda: prompt_for_detail_level_if_never_chosen(window))
             loop.run_forever()
-    finally:
-        # The line whose absence was the problem. In `finally` so that an
-        # orderly close and an exception on the way out both say so; only a
-        # process that never returns here stays silent, which is exactly the
-        # case the marker exists to catch.
+    except BaseException as exc:
+        reason = " ".join(f"{type(exc).__name__}: {exc}".split())
+        if len(reason) > 240:
+            reason = reason[:237] + "..."
+
+        if stage is None:
+            logger.exception("Quant Advisory Terminal stopped ABNORMALLY: %s", reason)
+            marker.record_outcome("runtime_error", reason)
+            raise
+
+        if stage == "engine" and runtime is not None:
+            stage = f"engine {runtime.orchestrator.starting_engine or 'unknown'}"
+        detail = f"{stage} - {reason}"
+        logger.exception(
+            "Quant Advisory Terminal STARTUP FAILED: %s. The trading session did not start. "
+            "Engines which had started were not stopped in order (Phase 5 P5-03b).",
+            detail,
+        )
+        marker.record_outcome("startup_failed", detail)
+        if runtime is not None:
+            runtime.session_controller.mark_startup_failed(detail)
+        QMessageBox.critical(
+            None,
+            "Quant Advisory Terminal - startup failed",
+            f"Startup failed: {detail}. The trading session did not start. "
+            "Details are in the QAT log.",
+        )
+        raise SystemExit(1) from None
+    else:
         logger.info("Quant Advisory Terminal stopped - shutdown reached normally")
         marker.release()
 

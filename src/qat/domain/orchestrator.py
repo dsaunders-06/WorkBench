@@ -29,6 +29,7 @@ class Orchestrator:
         self.bus = bus
         self._engines: list[Engine] = []
         self._running = False
+        self._starting_engine: str | None = None
 
     def register(self, engine: Engine) -> None:
         self._engines.append(engine)
@@ -38,7 +39,9 @@ class Orchestrator:
             return
         for engine in self._engines:
             logger.info("Starting engine: %s", engine.name)
+            self._starting_engine = engine.name
             await engine.start()
+            self._starting_engine = None
         self._running = True
 
     async def stop_all(self) -> None:
@@ -48,6 +51,11 @@ class Orchestrator:
             logger.info("Stopping engine: %s", engine.name)
             await engine.stop()
         self._running = False
+
+    @property
+    def starting_engine(self) -> str | None:
+        """Name of the engine being started, retained if its start raises."""
+        return self._starting_engine
 
     @property
     def is_running(self) -> bool:

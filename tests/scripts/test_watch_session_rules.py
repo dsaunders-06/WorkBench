@@ -155,3 +155,32 @@ def test_the_connection_storm_stays_quiet() -> None:
     before deciding NOT to surface WARNING as a level - which was the tempting
     fix and would have buried the live view on the first disconnect."""
     assert _classify("Could not read the account from the broker: Not connected", "WARNING") is None
+
+
+def test_startup_failure_is_surfaced_before_general_rules():
+    message = (
+        "Quant Advisory Terminal STARTUP FAILED: engine broker-connection - "
+        "ConnectionRefusedError: connection refused. The trading session did not start. "
+        "Engines which had started were "
+        "not stopped in order (Phase 5 P5-03b)."
+    )
+    assert _classify(message, "ERROR") == "STARTFAIL"
+    assert _classify(message + " reconciliation mismatch", "ERROR") == "STARTFAIL"
+    previous = (
+        "The previous run ended WITHOUT reaching its shutdown: its STARTUP FAILED "
+        "(connection refused)."
+    )
+    assert _classify(previous, "WARNING") == "LOSTRUN"
+
+
+def test_abnormal_stop_is_surfaced_before_general_rules():
+    assert (
+        _classify("Quant Advisory Terminal stopped ABNORMALLY: RuntimeError: loop failed", "ERROR")
+        == "STOPPED"
+    )
+    previous = (
+        "The previous run ended WITHOUT reaching its shutdown: it stopped ABNORMALLY (loop failed)."
+    )
+    assert _classify(previous, "WARNING") == "LOSTRUN"
+    normal = "Quant Advisory Terminal stopped - shutdown reached normally"
+    assert _classify(normal, "INFO") == "STOPPED"

@@ -172,6 +172,7 @@ async def test_a_real_open_still_reads_as_a_plain_start(caplog):
 
 async def test_the_override_survives_repeated_checks():
     controller, feed, _ = _controller(SATURDAY)
+    await controller.apply_once()
     await controller.force_start("tester")
 
     for _ in range(3):
@@ -186,6 +187,7 @@ async def test_the_override_retires_itself_once_the_market_opens():
     current = {"now": BEFORE_OPEN}
     controller, _, _ = _controller(BEFORE_OPEN, clock=lambda: current["now"])
 
+    await controller.apply_once()
     await controller.force_start("tester")
     assert controller.override_until_close is True
 
@@ -203,6 +205,7 @@ async def test_the_override_retires_itself_once_the_market_opens():
 
 async def test_clearing_the_override_stands_the_session_back_down():
     controller, _, engine = _controller(SATURDAY)
+    await controller.apply_once()
     await controller.force_start("tester")
 
     await controller.clear_override()
@@ -264,3 +267,58 @@ async def test_a_session_born_closed_still_says_so(caplog):
     stood = [r for r in caplog.records if "stood down" in r.message]
     assert not started, "announced a start for a session that never became active"
     assert len(stood) == 1, [r.message for r in stood]
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        (MID_SESSION, "Session: ACTIVE - ASX is open"),
+        (SATURDAY, "Session: standing by - ASX is weekend"),
+    ],
+)
+async def test_session_status_starting_until_first_check(now, expected):
+    controller, _, _ = _controller(now)
+
+    assert controller.status_line() == "Session: starting - trading inactive"
+    assert controller.active is True
+    assert controller.checked is False
+    await controller.apply_once()
+    assert controller.checked is True
+    assert controller.status_line() == expected
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_startup_failure_overrides_session_status(enabled):
+    controller, _, _ = _controller(MID_SESSION, enabled=enabled)
+    await controller.apply_once()
+    assert controller.startup_failure is None
+
+    controller.mark_startup_failed("broker refused connection")
+
+    assert controller.startup_failure == "broker refused connection"
+    assert controller.status_line() == "Session: startup failed - trading inactive"
+
+
+async def test_force_start_is_refused_before_first_check(caplog):
+    controller, feed, _ = _controller(SATURDAY)
+
+    await controller.force_start("tester")
+
+    assert controller.override_until_close is False
+    assert controller.checked is False
+    assert feed.started == feed.stopped == 0
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_force_start_is_refused_after_startup_failure(enabled, caplog):
+    controller, feed, _ = _controller(SATURDAY, enabled=enabled)
+    await controller.apply_once()
+    previous_counts = (feed.started, feed.stopped)
+    controller.mark_startup_failed("broker refused connection")
+
+    await controller.force_start("tester")
+
+    assert controller.override_until_close is False
+    assert (feed.started, feed.stopped) == previous_counts
+    assert any(record.levelname == "WARNING" for record in caplog.records)

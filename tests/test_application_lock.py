@@ -155,6 +155,11 @@ def test_app_holds_lock_through_migration_engines_loop_and_marker(
         def release(self):
             checkpoint("marker released")
 
+        def record_outcome(self, outcome, detail):
+            assert outcome == "runtime_error"
+            assert detail == "ValueError: loop failed"
+            checkpoint("marker kept with its outcome")
+
     def migrate():
         checkpoint("migration")
         return SimpleNamespace(summary_line=lambda: "test migration")
@@ -190,7 +195,7 @@ def test_app_holds_lock_through_migration_engines_loop_and_marker(
         "engines started",
         "event loop",
         "loop closed",
-        "marker released",
+        "marker kept with its outcome" if fail_in_loop else "marker released",
     ]
     with ApplicationLock(path):
         pass

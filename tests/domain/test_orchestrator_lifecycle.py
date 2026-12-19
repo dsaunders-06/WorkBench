@@ -74,3 +74,50 @@ async def test_stop_all_before_start_is_a_noop():
     await orchestrator.stop_all()
 
     assert not engine.stopped
+
+
+@pytest.mark.asyncio
+async def test_starting_engine_name_is_available_during_and_after_failed_start():
+    orchestrator = Orchestrator(EventBus())
+    observed = []
+
+    class FailingEngine(RecordingEngine):
+        name = "failing-engine"
+
+        async def start(self):
+            observed.append(orchestrator.starting_engine)
+            raise RuntimeError("start failed")
+
+    orchestrator.register(FailingEngine())
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        await orchestrator.start_all()
+
+    assert observed == ["failing-engine"]
+    assert orchestrator.starting_engine == "failing-engine"
+    assert not orchestrator.is_running
+
+
+@pytest.mark.asyncio
+async def test_starting_engine_name_is_cleared_after_successful_starts():
+    orchestrator = Orchestrator(EventBus())
+    observed = []
+
+    class NamedEngine(RecordingEngine):
+        def __init__(self, name):
+            super().__init__()
+            self.name = name
+
+        async def start(self):
+            observed.append(orchestrator.starting_engine)
+            await super().start()
+
+    orchestrator.register(NamedEngine("first"))
+    orchestrator.register(NamedEngine("second"))
+
+    assert orchestrator.starting_engine is None
+    await orchestrator.start_all()
+
+    assert observed == ["first", "second"]
+    assert orchestrator.starting_engine is None
+    assert orchestrator.is_running

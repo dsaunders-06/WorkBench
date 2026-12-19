@@ -79,6 +79,8 @@ class SessionController:
         # session begins life active and the first check stands it down if the
         # market is shut.
         self.active = True
+        self.checked = False
+        self.startup_failure: str | None = None
         self.override_until_close = False
         self._task: asyncio.Task[None] | None = None
         # Whether the last `apply_once` changed the session state.
@@ -160,6 +162,7 @@ class SessionController:
         self._transitioned = desired != self.active
         if self._transitioned:
             await self._set_active(desired, session)
+        self.checked = True
         return self.active
 
     def _announce_active(self, session: mc.MarketSession) -> None:
@@ -205,6 +208,9 @@ class SessionController:
             )
         self.active = active
 
+    def mark_startup_failed(self, reason: str) -> None:
+        self.startup_failure = reason
+
     # --- manual override ----------------------------------------------------
 
     async def force_start(self, operator: str = "operator") -> None:
@@ -213,6 +219,9 @@ class SessionController:
         Deliberately not permanent. The operator gets to work now; the app does
         not quietly acquire a standing exemption from its own schedule.
         """
+        if self.startup_failure is not None or (self.enabled and not self.checked):
+            logger.warning("Trading session force-start refused by startup guard for %s", operator)
+            return
         self.override_until_close = True
         logger.info("Trading session force-started by %s while %s is closed", operator, self.market)
         await self.apply_once()
@@ -224,6 +233,10 @@ class SessionController:
     # --- display ------------------------------------------------------------
 
     def status_line(self) -> str:
+        if self.startup_failure is not None:
+            return "Session: startup failed - trading inactive"
+        if self.enabled and not self.checked:
+            return "Session: starting - trading inactive"
         if not self.enabled:
             return "Session: always on (simulated prices have no trading hours)"
         if self.active and self.override_until_close:

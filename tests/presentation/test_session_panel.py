@@ -142,6 +142,7 @@ def test_the_panel_reports_the_controller_state_rather_than_re_deriving_it(qtbot
 
     controller.enabled = True
     controller.active = False
+    controller.checked = True
     screen.session_panel.refresh()
 
     assert "standing by" in screen.session_panel.session_status.text()
