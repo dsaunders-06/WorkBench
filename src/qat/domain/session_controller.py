@@ -236,7 +236,7 @@ class SessionController:
         if self.startup_failure is not None:
             return "Session: startup failed - trading inactive"
         if self.enabled and not self.checked:
-            return "Session: starting - trading inactive"
+            return "Session: starting - market hours not yet checked"
         if not self.enabled:
             return "Session: always on (simulated prices have no trading hours)"
         if self.active and self.override_until_close:

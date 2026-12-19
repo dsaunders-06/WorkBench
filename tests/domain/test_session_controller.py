@@ -279,7 +279,7 @@ async def test_a_session_born_closed_still_says_so(caplog):
 async def test_session_status_starting_until_first_check(now, expected):
     controller, _, _ = _controller(now)
 
-    assert controller.status_line() == "Session: starting - trading inactive"
+    assert controller.status_line() == "Session: starting - market hours not yet checked"
     assert controller.active is True
     assert controller.checked is False
     await controller.apply_once()
